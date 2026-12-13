@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     )
 
     bot_token: str = Field(default="", alias="BOT_TOKEN")
+    # Прокси только для Telegram Bot API, например socks5://127.0.0.1:1080
+    # или http://user:pass@proxy.example:3128. Пустое значение — прямое соединение.
+    telegram_proxy: str = Field(default="", alias="TELEGRAM_PROXY")
     agent_url: str = Field(default="http://agent:8080", alias="AGENT_URL")
     db_path: Path = Field(default=Path("/data/ruprobe.sqlite3"), alias="DB_PATH")
 

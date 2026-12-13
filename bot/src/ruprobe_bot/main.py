@@ -14,17 +14,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from urllib.parse import urlsplit
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from .agent_client import AgentClient, AgentError
 from .db import Database
 from .handlers import build_router
-from .registry import Registry
+from .registry import BlockRegistry
 from .service import mark_stale_checks_failed
-from .settings import get_settings
+from .settings import Settings, get_settings
 
 log = logging.getLogger("ruprobe")
 
@@ -57,6 +59,26 @@ async def wait_for_agent(settings, *, attempts: int = 30, delay: float = 2.0) ->
     log.error("agent did not become ready; continuing anyway")
 
 
+def create_bot(settings: Settings) -> Bot:
+    """Создаёт Bot; TELEGRAM_PROXY применяется только к Telegram Bot API."""
+    proxy = settings.telegram_proxy.strip() or None
+    if proxy is not None:
+        parsed = urlsplit(proxy)
+        if parsed.scheme.lower() not in {"http", "socks4", "socks5", "socks5h"} or not parsed.hostname:
+            raise ValueError(
+                "TELEGRAM_PROXY должен быть URL вида "
+                "socks5://host:1080 или http://host:3128"
+            )
+        # Не логируем URL целиком: в нём могут быть логин и пароль.
+        log.info("Telegram proxy enabled (%s)", parsed.scheme.lower())
+    session = AiohttpSession(proxy=proxy)
+    return Bot(
+        token=settings.bot_token,
+        session=session,
+        default=DefaultBotProperties(),
+    )
+
+
 async def async_main() -> None:
     settings = get_settings()
     if not settings.bot_token:
@@ -71,16 +93,21 @@ async def async_main() -> None:
         log.info("marked %d stale checks as failed", stale)
 
     # Реестр блокировок как фоновая загрузка: кэш — мгновенно, сеть — по графику.
-    registry = Registry(settings) if settings.registry_enabled else None
+    registry = (
+        BlockRegistry(
+            urls=[settings.registry_url_ipsum, settings.registry_url_ipsmart],
+            cache_path=settings.registry_cache_path,
+            refresh_s=settings.registry_refresh_s,
+        )
+        if settings.registry_enabled
+        else None
+    )
     if registry is not None:
         registry.start()
 
     await wait_for_agent(settings)
 
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(),
-    )
+    bot = create_bot(settings)
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(build_router(db, settings, registry))
 

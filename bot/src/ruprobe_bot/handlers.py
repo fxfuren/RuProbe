@@ -21,7 +21,7 @@ from .agent_client import AgentClient, JobSnapshot
 from .db import Database
 from .keyboards import MAIN_MENU, quick_targets
 from .models import TargetKind
-from .registry import Registry, registry_note_for
+from .registry import BlockRegistry, registry_note_for
 from .rendering import (
     InputRichBlockParagraph,
     InputRichMessage,
@@ -60,7 +60,7 @@ HELP_TEXT = (
 )
 
 
-def build_router(db: Database, settings: Settings, registry: Registry | None = None) -> Router:
+def build_router(db: Database, settings: Settings, registry: BlockRegistry | None = None) -> Router:
     """Собирает роутер с доступом к БД, настройкам и реестру блокировок."""
 
     @router.message(CommandStart())

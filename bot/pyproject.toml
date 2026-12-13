@@ -7,6 +7,8 @@ dependencies = [
     # aiogram 3.31.0 — Bot API 10.3. «aiogram 10.3» не существует: 10.3 — это
     # версия Bot API, а не библиотеки. См. docs/stack.md, раздел 2.1.
     "aiogram==3.31.0",
+    # Нужен AiohttpSession для socks4/socks5-прокси Telegram Bot API.
+    "aiohttp-socks==0.11.0",
     "sqlalchemy[asyncio]==2.0.44",
     "aiosqlite==0.21.0",
     "alembic==1.16.5",

@@ -54,6 +54,7 @@ services:
         condition: service_healthy
     environment:
       BOT_TOKEN: ${BOT_TOKEN:?BOT_TOKEN is required}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
       AGENT_URL: "http://agent:8080"
       DB_PATH: "/data/ruprobe.sqlite3"
       REGION: ${REGION:-default}
