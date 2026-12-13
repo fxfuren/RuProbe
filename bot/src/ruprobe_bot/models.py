@@ -56,6 +56,9 @@ class VerdictClass(str, enum.Enum):
     DEGRADATION = "degradation"
     DNS_INTERFERENCE = "dns_interference"
     UNAVAILABLE_OTHER = "unavailable_other"
+    AVAILABLE = "available"
+    INSUFFICIENT_DATA = "insufficient_data"
+    HTTP_ERROR = "http_error"
 
 
 class ObservationPoint(Base):

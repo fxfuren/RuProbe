@@ -36,7 +36,10 @@ def _database_url() -> str:
     url = os.getenv("ALEMBIC_DATABASE_URL")
     if url:
         return url
-    return get_settings().database_url
+    settings = get_settings()
+    if not context.is_offline_mode():
+        settings.db_path.parent.mkdir(parents=True, exist_ok=True)
+    return settings.database_url
 
 
 def run_migrations_offline() -> None:

@@ -8,6 +8,8 @@ package queue
 import (
 	"context"
 	"errors"
+	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -201,6 +203,11 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 	}
 
 	results := make([]probe.Result, 0, len(targets))
+	started := time.Now()
+	log.Printf("job=%s start targets=%d timeout=%s", jobID, len(targets), timeout)
+	defer func() {
+		log.Printf("job=%s end results=%d elapsed=%s context=%v", jobID, len(results), time.Since(started), ctx.Err())
+	}()
 	for i, raw := range targets {
 		select {
 		case <-ctx.Done():
@@ -209,6 +216,7 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 		}
 		target, err := probe.ParseTarget(raw)
 		if err != nil {
+			log.Printf("job=%s item=%d invalid_target", jobID, i+1)
 			results = append(results, probe.Result{
 				Target: raw,
 				Kind:   string(probe.TargetUnknown),
@@ -217,7 +225,8 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 			onDone(i + 1)
 			continue
 		}
-		results = append(results, probe.Run(ctx, probe.Options{
+		itemStart := time.Now()
+		result := probe.Run(ctx, probe.Options{
 			Target:          target,
 			Kinds:           kinds,
 			Port:            volume.Port,
@@ -226,9 +235,20 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 			NeighborLimit:   volume.NeighborLimit,
 			NeighborScope:   volume.NeighborScope,
 			OnProbe: func(name string) {
+				log.Printf("job=%s item=%d start=%s elapsed=%s", jobID, i+1, name, time.Since(itemStart))
 				q.setCurrentProbe(jobID, name)
 			},
-		}))
+		})
+		if tcp := result.Facts.TCP; tcp != nil {
+			log.Printf("job=%s item=%d tcp_connected=%t", jobID, i+1, tcp.Connected)
+		}
+		for _, msg := range result.Errors {
+			if strings.HasPrefix(msg, "skipped: ") {
+				log.Printf("job=%s item=%d %q", jobID, i+1, msg)
+			}
+		}
+		log.Printf("job=%s item=%d done elapsed=%s errors_and_skips=%d", jobID, i+1, time.Since(itemStart), len(result.Errors))
+		results = append(results, result)
 		onDone(i + 1)
 	}
 	return results

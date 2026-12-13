@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from typing import Any
 
 from .models import VerdictClass
@@ -106,7 +107,7 @@ def classify(raw: dict[str, Any]) -> Classification:
     elif neighbors_all_dead:
         # Поддержка, не самостоятельный класс: мёртвый /24 чаще мёртвая сеть.
         signals.append(
-            Signal("neighbors_all_dead", f"Все {probed} соседних адресов недоступны: похоже на проблему сети или префикса", 0.2)
+            Signal("neighbors_all_dead", f"Нет ответа от {probed} соседних адресов. Это не определяет доступность цели", 0.2)
         )
     elif neighbors_all_alive:
         signals.append(
@@ -160,8 +161,13 @@ def classify(raw: dict[str, Any]) -> Classification:
 
     # --- пометки о пропущенных зондах (план, фаза 3 п.6) ----------------------
     # Для голого IP SNI-зонды не запрашиваются: SNI = IP невалиден.
-    if "neighbors" in raw and "sni" not in raw:
-        notes_parts.append("sni_skipped_for_ip: SNI-пробы для голого IP бессмысленны")
+    if "sni" not in raw and tcp.get("host"):
+        try:
+            ip_address(tcp["host"])
+        except ValueError:
+            pass
+        else:
+            notes_parts.append("sni_skipped_for_ip: цель задана IP-адресом")
     # Пропущенные из-за fast-fail: TCP не установился, зависимые зонды не запускались.
     if not tcp.get("connected") and "sni" not in raw and "tls_full" not in raw and "throughput" not in raw:
         notes_parts.append("probes_skipped: sni, tls_full, throughput — TCP не установился")
@@ -220,8 +226,8 @@ def classify(raw: dict[str, Any]) -> Classification:
                     )
             return _finalize(klass, signals, base=0.15)
         return Classification(
-            klass=VerdictClass.UNAVAILABLE_OTHER,
-            confidence=0.2,
+            klass=VerdictClass.INSUFFICIENT_DATA,
+            confidence=0.0,
             signals=[Signal("no_data", "Недостаточно фактов для классификации", 0.0)],
             notes="Зонды не дали различимых сигнатур.",
         )
@@ -236,24 +242,19 @@ def classify(raw: dict[str, Any]) -> Classification:
             signals.append(
                 Signal("handshake_rst", "RST во время handshake: возможен HTTPS-Reset по списку", 0.3)
             )
-        if signals:
+        if tls_full.get("timeout_happened") or tls_full.get("reset_received"):
             notes = "; ".join(notes_parts)
             return _finalize(VerdictClass.UNAVAILABLE_OTHER, signals, base=0.2, notes=notes)
 
-    notes = "; ".join(notes_parts)
-    if notes:
-        return Classification(
-            klass=VerdictClass.UNAVAILABLE_OTHER,
-            confidence=0.2 if not signals else 0.35,
-            signals=signals or [Signal("no_data", "Недостаточно фактов для классификации", 0.0)],
-            notes=notes or "Классификация не подтверждена: цель отвечает, сигнатур отказа не найдено.",
-        )
-    return Classification(
-        klass=VerdictClass.UNAVAILABLE_OTHER,
-        confidence=0.2 if not signals else 0.35,
-        signals=signals or [Signal("no_data", "Недостаточно фактов для классификации", 0.0)],
-        notes="Классификация не подтверждена: цель отвечает, сигнатур отказа не найдено.",
-    )
+    status = tls_full.get("http_status")
+    if tls_full.get("tls_handshake") and isinstance(status, int) and 200 <= status < 600:
+        klass = VerdictClass.AVAILABLE if status < 400 else VerdictClass.HTTP_ERROR
+        signals.append(Signal("https_response", f"Сервер ответил по HTTPS: HTTP {status}", 0.0))
+        return Classification(klass, 0.95, signals, notes="; ".join(notes_parts))
+
+    layer = "TLS" if tls_full.get("tls_handshake") else "TCP"
+    signals.append(Signal("no_data", f"{layer}-соединение установлено, нет данных об ответе HTTPS", 0.0))
+    return Classification(VerdictClass.INSUFFICIENT_DATA, 0.0, signals, notes="; ".join(notes_parts))
 
 
 def _dns_signals(
@@ -383,7 +384,10 @@ CLASS_LABELS: dict[VerdictClass, str] = {
     VerdictClass.BLOCK_SNI: "блокировка по признакам протокола (SNI)",
     VerdictClass.DEGRADATION: "деградация пропускной способности",
     VerdictClass.DNS_INTERFERENCE: "вмешательство в разрешение имён",
-    VerdictClass.UNAVAILABLE_OTHER: "недоступность не по ТСПУ",
+    VerdictClass.UNAVAILABLE_OTHER: "соединение не удалось, причина не установлена",
+    VerdictClass.AVAILABLE: "HTTPS доступен",
+    VerdictClass.HTTP_ERROR: "сервер ответил ошибкой HTTP",
+    VerdictClass.INSUFFICIENT_DATA: "недостаточно данных",
 }
 
 

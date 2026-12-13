@@ -64,8 +64,7 @@ def test_dns_ok_is_not_classified_as_interference():
         "tls_full": {"tls_handshake": True, "http_status": 200},
     }
     result = classify(raw)
-    assert result.klass is VerdictClass.UNAVAILABLE_OTHER
-    assert result.confidence < 0.5
+    assert result.klass is VerdictClass.AVAILABLE
 
 
 def test_block_sni_from_silent_drop_with_working_control():
@@ -145,7 +144,7 @@ def test_degradation_from_low_throughput_with_working_handshake():
     assert {"low_throughput", "transfer_stalled", "short_request_ok"} <= codes
 
 
-def test_healthy_target_is_unavailable_other():
+def test_healthy_target_is_available():
     raw = {
         "tcp": {"connected": True, "timeout_happened": False, "reset_received": False, "rtt_ms": 15.0},
         "tls_full": {"tls_handshake": True, "http_status": 200},
@@ -161,13 +160,35 @@ def test_healthy_target_is_unavailable_other():
         "icmp": {"alive": True, "rtt_ms": 12.0, "packet_loss": 0.0},
     }
     result = classify(raw)
-    assert result.klass is VerdictClass.UNAVAILABLE_OTHER
-    assert result.confidence <= 0.35
+    assert result.klass is VerdictClass.AVAILABLE
+
+
+def test_tcp_only_is_not_a_site_failure():
+    result = classify({"tcp": {"connected": True, "rtt_ms": 177}, "icmp": {"alive": False}})
+    assert result.klass is VerdictClass.INSUFFICIENT_DATA
+
+
+def test_silent_neighbors_do_not_imply_tls_failure():
+    result = classify({"tcp": {"connected": True}, "neighbors": {"probed": 16, "alive": 0, "dead": 16}})
+    assert result.klass is VerdictClass.INSUFFICIENT_DATA
+
+
+def test_http_error_is_not_a_connection_failure():
+    result = classify({"tcp": {"connected": True}, "tls_full": {"tls_handshake": True, "http_status": 503}})
+    assert result.klass is VerdictClass.HTTP_ERROR
+
+
+def test_hyphenated_domain_is_not_a_range():
+    from ruprobe_bot.handlers import _target_kind
+    from ruprobe_bot.models import TargetKind
+
+    assert _target_kind("cache-lim-tier1-v6.example.org") is TargetKind.DOMAIN
+    assert _target_kind("192.0.2.1-192.0.2.2") is TargetKind.RANGE
 
 
 def test_empty_facts_do_not_crash():
     result = classify({})
-    assert result.klass is VerdictClass.UNAVAILABLE_OTHER
+    assert result.klass is VerdictClass.INSUFFICIENT_DATA
     assert result.confidence <= 1.0
 
 
@@ -302,7 +323,7 @@ def test_throughput_ignored_without_tls_handshake():
 
 def test_sni_skipped_for_ip_is_annotated():
     raw = {
-        "tcp": {"connected": True, "timeout_happened": False, "reset_received": False, "rtt_ms": 15.0},
+        "tcp": {"host": "192.0.2.1", "connected": True, "rtt_ms": 15.0},
         "udp": {"responded": True},
         "icmp": {"alive": True, "method": "icmp"},
         "neighbors": {"probed": 16, "alive": 16, "dead": 0, "alive_ratio": 1.0},

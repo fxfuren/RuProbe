@@ -29,7 +29,7 @@ from .rendering import (
     build_short_report,
     enforce_limits,
 )
-from .service import CheckReport, create_check, probes_for, run_check
+from .service import CheckReport, create_check, probes_for, run_check, target_kind_for
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -86,7 +86,7 @@ def build_router(db: Database, settings: Settings, registry: BlockRegistry | Non
             await state.set_state(ProbeFlow.waiting_target)
             await message.answer("Отправьте цель: домен, IP, подсеть или диапазон.")
             return
-        await _start_probe(message, parts[1].strip(), db, settings, state)
+        await _start_probe(message, parts[1].strip(), db, settings, state, registry)
 
     @router.message(F.text == "Проверить")
     async def handle_check_button(message: Message, state: FSMContext) -> None:
@@ -97,7 +97,7 @@ def build_router(db: Database, settings: Settings, registry: BlockRegistry | Non
     async def handle_quick(callback: CallbackQuery, state: FSMContext) -> None:
         target = (callback.data or "").split(":", 1)[1]
         if callback.message is not None:
-            await _start_probe(callback.message, target, db, settings, state)
+            await _start_probe(callback.message, target, db, settings, state, registry)
         await callback.answer()
 
     @router.message(ProbeFlow.waiting_target)
@@ -106,7 +106,7 @@ def build_router(db: Database, settings: Settings, registry: BlockRegistry | Non
         if not target:
             await message.answer("Пустая цель. Отправьте домен, IP, подсеть или диапазон.")
             return
-        await _start_probe(message, target, db, settings, state)
+        await _start_probe(message, target, db, settings, state, registry)
 
     @router.message()
     async def handle_fallback(message: Message, state: FSMContext) -> None:
@@ -114,7 +114,7 @@ def build_router(db: Database, settings: Settings, registry: BlockRegistry | Non
         if not target:
             await message.answer("Не понял сообщение. Используйте /help.")
             return
-        await _start_probe(message, target, db, settings, state)
+        await _start_probe(message, target, db, settings, state, registry)
 
     return router
 
@@ -125,6 +125,7 @@ async def _start_probe(
     db: Database,
     settings: Settings,
     state: FSMContext,
+    registry: BlockRegistry | None,
 ) -> None:
     """Создаёт проверку и запускает фоновую задачу."""
     await state.clear()
@@ -296,13 +297,7 @@ def _draft_text(target: str, snapshot: JobSnapshot) -> str:
 
 def _target_kind(raw: str) -> TargetKind:
     """Вид цели для записи в БД. Агент определит его точнее сам."""
-    if "/" in raw:
-        return TargetKind.CIDR
-    if "-" in raw and not raw.startswith("-"):
-        return TargetKind.RANGE
-    if raw.replace(".", "").isdigit():
-        return TargetKind.NET
-    return TargetKind.DOMAIN
+    return target_kind_for(raw)
 
 
 def _probes_for(target: str) -> list[str]:

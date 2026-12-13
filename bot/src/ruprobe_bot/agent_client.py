@@ -71,8 +71,13 @@ class AgentClient:
 
     async def __aenter__(self) -> "AgentClient":
         if self._client is None:
-            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=30.0)
+            self._client = self._new_client()
         return self
+
+    def _new_client(self) -> httpx.AsyncClient:
+        # Системный прокси Windows может перехватывать даже запросы к localhost.
+        local = httpx.URL(self._base_url).host in {"localhost", "127.0.0.1", "::1"}
+        return httpx.AsyncClient(base_url=self._base_url, timeout=30.0, trust_env=not local)
 
     async def __aexit__(self, *exc_info: object) -> None:
         if self._owns_client and self._client is not None:
@@ -83,7 +88,7 @@ class AgentClient:
     def client(self) -> httpx.AsyncClient:
         if self._client is None:
             # Ленивая инициализация: клиент можно использовать и без контекста.
-            self._client = httpx.AsyncClient(base_url=self._base_url, timeout=30.0)
+            self._client = self._new_client()
         return self._client
 
     async def health(self) -> dict[str, Any]:

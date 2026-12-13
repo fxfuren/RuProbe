@@ -52,6 +52,9 @@ _CLASS_MARK = {
     VerdictClass.DEGRADATION: "~",
     VerdictClass.DNS_INTERFERENCE: "?",
     VerdictClass.UNAVAILABLE_OTHER: "—",
+    VerdictClass.AVAILABLE: "+",
+    VerdictClass.HTTP_ERROR: "!",
+    VerdictClass.INSUFFICIENT_DATA: "?",
 }
 
 DISCLAIMER = (
@@ -175,7 +178,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
 
     # --- сигнатуры -----------------------------------------------------------
     blocks.append(InputRichBlockDivider())
-    blocks.append(InputRichBlockSectionHeading(text="Сработавшие сигнатуры", size=3))
+    blocks.append(InputRichBlockSectionHeading(text="Результаты измерений", size=3))
     for item in shown:
         blocks.append(
             InputRichBlockParagraph(
@@ -211,7 +214,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
                 "ICMP недоступен (нет raw-сокета), живость проверена через TCP — интерпретировать осторожно"
             )
         if item.skipped_probes:
-            notes.append(f"Пропущено: {', '.join(item.skipped_probes)} — TCP не установился")
+            notes.append(f"Пропущено: {'; '.join(item.skipped_probes)}")
         if item.neighbors_probed:
             notes.append(
                 f"Соседи {item.neighbors_alive}/{item.neighbors_dead} (проверено {item.neighbors_probed})"
@@ -245,7 +248,7 @@ def _row_for(item: TargetReport) -> list[RichBlockTableCell]:
     return [
         _cell(RichTextCode(text=item.target)),
         _cell(f"{_CLASS_MARK.get(klass, '?')} {class_label(klass)}"),
-        _cell(f"{item.classification.confidence:.0%}", align="center"),
+        _cell("—" if klass is VerdictClass.INSUFFICIENT_DATA else f"{item.classification.confidence:.0%}", align="center"),
         _cell(_fmt_rtt(item.rtt_ms), align="right"),
         _cell(_fmt_throughput(item.throughput_bps), align="right"),
         _cell(_transport_note(item), align="center"),
@@ -260,7 +263,7 @@ def dominant_class(reports: list[TargetReport]) -> VerdictClass:
         klass = item.classification.klass
         scores[klass] = scores.get(klass, 0.0) + max(item.classification.confidence, 0.1)
     if not scores:
-        return VerdictClass.UNAVAILABLE_OTHER
+        return VerdictClass.INSUFFICIENT_DATA
     return max(scores.items(), key=lambda kv: kv[1])[0]
 
 

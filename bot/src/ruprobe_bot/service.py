@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from datetime import datetime, timezone
 
 from sqlalchemy import select, update
@@ -254,11 +255,18 @@ async def save_results(
                 )
             )
 
-            skipped = [
-                line.removeprefix("skipped: ").split(":")[0].strip()
-                for line in item.get("errors") or []
-                if line.startswith("skipped: ")
-            ]
+            skipped = []
+            groups: dict[str, list[str]] = {}
+            for line in item.get("errors") or []:
+                if line.startswith("skipped: "):
+                    name, _, reason = line.removeprefix("skipped: ").partition(":")
+                    groups.setdefault(reason.strip(), []).append(name.strip())
+            for reason, names in groups.items():
+                description = {
+                    "overall deadline exceeded": "истекло общее время проверки",
+                    "tcp not connected": "TCP не установился",
+                }.get(reason, reason or "причина не указана")
+                skipped.append(f"{', '.join(names)} — {description}")
             reports.append(
                 TargetReport(
                     target=probe_result.target_value,
@@ -329,7 +337,7 @@ async def run_check(
 ) -> CheckReport:
     """Полный цикл: задание → опрос → классификация → запись."""
     probes = probes or DEFAULT_PROBES
-    target_kind = classify_target_kind(targets[0], _guess_kind(targets[0]))
+    target_kind = target_kind_for(targets[0])
 
     started = datetime.now(timezone.utc)
     try:
@@ -380,15 +388,20 @@ async def run_check(
     )
 
 
-def _guess_kind(raw: str) -> str:
-    """Локальная догадка о виде цели: нужна только для записи в БД."""
+def target_kind_for(raw: str) -> TargetKind:
+    raw = raw.strip()
     if "/" in raw:
-        return "cidr"
-    if "-" in raw:
-        return "range"
-    if raw.replace(".", "").isdigit():
-        return "net"
-    return "domain"
+        return TargetKind.CIDR
+    left, sep, right = raw.partition("-")
+    try:
+        start = ip_address(left.strip())
+        if not sep:
+            return TargetKind.NET
+        if start.version == ip_address(right.strip()).version:
+            return TargetKind.RANGE
+    except ValueError:
+        pass
+    return TargetKind.DOMAIN
 
 
 __all__ = [
@@ -398,6 +411,7 @@ __all__ = [
     "CIDR_PROBES",
     "RANGE_PROBES",
     "probes_for",
+    "target_kind_for",
     "CheckReport",
     "TargetReport",
     "classify_target_kind",
