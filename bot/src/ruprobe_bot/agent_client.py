@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 
@@ -99,7 +99,11 @@ class AgentClient:
         except httpx.HTTPError as exc:
             raise AgentError(f"agent health failed: {exc}") from exc
 
-    async def submit_batch(
+    async def submit_batch(self, targets: list[str], **options: Any) -> str:
+        job_id, _ = await self._submit_batch(targets, **options)
+        return job_id
+
+    async def _submit_batch(
         self,
         targets: list[str],
         *,
@@ -110,8 +114,8 @@ class AgentClient:
         neighbor_limit: int | None = None,
         neighbor_scope: str | None = None,
         expand_limit: int | None = None,
-    ) -> str:
-        """Создаёт задание и возвращает его идентификатор."""
+    ) -> tuple[str, int]:
+        """Возвращает ID и число целей после раскрытия агентом."""
         payload: dict[str, Any] = {
             "targets": targets,
             "timeout_ms": timeout_ms or self._default_timeout_ms,
@@ -137,7 +141,21 @@ class AgentClient:
             raise AgentJobLost("agent does not expose /probe/batch")
         if response.status_code >= 400:
             raise AgentError(f"agent rejected batch: {response.status_code} {response.text[:200]}")
-        return response.json()["job_id"]
+        data = self._object(response, 202)
+        job_id, total = data.get('job_id'), data.get('total')
+        if not isinstance(job_id, str) or not job_id.strip() or type(total) is not int or total < 1:
+            raise AgentError('Некорректное подтверждение задания')
+        return job_id, total
+
+    @staticmethod
+    def _object(response: httpx.Response, expected: int) -> dict[str, Any]:
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise AgentError('Некорректный JSON агента') from exc
+        if response.status_code != expected or not isinstance(data, dict):
+            raise AgentError('Некорректный ответ агента')
+        return data
 
     async def job(self, job_id: str) -> JobSnapshot:
         """Читает состояние задания. 404 превращается в AgentJobLost."""
@@ -151,15 +169,20 @@ class AgentClient:
         if response.status_code >= 400:
             raise AgentError(f"agent error: {response.status_code} {response.text[:200]}")
 
-        data = response.json()
-        progress = data.get("progress") or {}
+        data = self._object(response, 200)
+        progress = data.get('progress')
+        if (data.get('job_id') != job_id or data.get('status') not in ('queued', 'running', 'done', 'failed')
+                or not isinstance(progress, dict)):
+            raise AgentError('Некорректное состояние задания')
+        completed, total = progress.get('completed'), progress.get('total')
+        if type(completed) is not int or type(total) is not int or not 0 <= completed <= total:
+            raise AgentError('Некорректный прогресс задания')
+        if data.get('error') is not None and not isinstance(data['error'], str):
+            raise AgentError('Некорректное описание ошибки')
         return JobSnapshot(
-            job_id=data.get("job_id", job_id),
-            status=data.get("status", "unknown"),
-            progress=JobProgress(
-                completed=int(progress.get("completed", 0)),
-                total=int(progress.get("total", 0)),
-            ),
+            job_id=job_id,
+            status=data['status'],
+            progress=JobProgress(completed, total),
             results=data.get("results") or [],
             error=data.get("error"),
             current_probe=data.get("current_probe"),
@@ -177,6 +200,7 @@ class AgentClient:
         poll_interval: float = 1.5,
         poll_timeout: float = 600.0,
         on_progress: Any = None,
+        on_accepted: Callable[[str], Awaitable[None]] | None = None,
     ) -> tuple[str, JobSnapshot]:
         """Создаёт задание и ждёт его завершения.
 
@@ -184,7 +208,7 @@ class AgentClient:
         отзывчивый прогресс на маленьких целях, рост интервала не молотит
         агент на длинных диапазонах.
         """
-        job_id = await self.submit_batch(
+        job_id, expected = await self._submit_batch(
             targets,
             probes=probes,
             timeout_ms=timeout_ms,
@@ -193,19 +217,25 @@ class AgentClient:
             neighbor_scope=neighbor_scope,
         )
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + poll_timeout
-        interval = poll_interval
+        if on_accepted is not None:
+            await on_accepted(job_id)
+        try:
+            return await asyncio.wait_for(
+                self._poll(job_id, expected, poll_interval, on_progress), timeout=poll_timeout
+            )
+        except asyncio.TimeoutError as exc:
+            raise AgentError(f"job {job_id} did not finish within {poll_timeout:g}s") from exc
 
+    async def _poll(self, job_id: str, expected: int, interval: float, on_progress: Any) -> tuple[str, JobSnapshot]:
         while True:
             snapshot = await self.job(job_id)
+            if snapshot.progress.total != expected:
+                raise AgentError('Изменилось число целей задания')
             if on_progress is not None:
                 result = on_progress(snapshot)
                 if asyncio.iscoroutine(result):
                     await result
             if snapshot.is_done:
                 return job_id, snapshot
-            if loop.time() >= deadline:
-                raise AgentError(f"job {job_id} did not finish within {poll_timeout:.0f}s")
             await asyncio.sleep(interval)
             interval = min(interval * 1.25, 4.0)

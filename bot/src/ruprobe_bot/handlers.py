@@ -29,7 +29,7 @@ from .rendering import (
     build_short_report,
     enforce_limits,
 )
-from .service import CheckReport, create_check, probes_for, run_check, target_kind_for
+from .service import CheckReport, create_check, fail_check, probes_for, run_check, target_kind_for
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -163,7 +163,14 @@ async def _start_probe(
     status_text = f"Проверяю {target}…"
     if registry_line:
         status_text = f"Проверяю {target} ({registry_line})…"
-    status_message = await message.answer(status_text)
+    try:
+        status_message = await message.answer(status_text)
+    except (Exception, asyncio.CancelledError):
+        try:
+            await fail_check(db, check_id, 'Не удалось отправить начальное сообщение')
+        except Exception:
+            log.error('check_id=%s: не удалось записать FAILED', check_id)
+        raise
     observation = point.label()
 
     task = asyncio.create_task(
@@ -224,22 +231,30 @@ async def _run_and_report(
         except Exception:  # noqa: BLE001 — черновик необязателен, падать нельзя
             log.debug("draft update failed", exc_info=True)
 
-    async with AgentClient(
-        settings.agent_url,
-        default_timeout_ms=settings.agent_timeout_ms,
-        throughput_bytes=settings.throughput_bytes,
-    ) as agent:
-        report = await run_check(
-            db,
-            agent,
-            settings,
-            targets=[target],
-            observation_point_id=0,
-            check_id=check_id,
-            probes=_probes_for(target),
-            registry_hit=registry_hit,
-            on_progress=on_progress,
-        )
+    try:
+        async with AgentClient(
+            settings.agent_url,
+            default_timeout_ms=settings.agent_timeout_ms,
+            throughput_bytes=settings.throughput_bytes,
+        ) as agent:
+            report = await run_check(
+                db,
+                agent,
+                settings,
+                targets=[target],
+                observation_point_id=0,
+                check_id=check_id,
+                probes=_probes_for(target),
+                registry_hit=registry_hit,
+                on_progress=on_progress,
+            )
+    except (Exception, asyncio.CancelledError) as exc:
+        reason = 'Измерение отменено' if isinstance(exc, asyncio.CancelledError) else 'Ошибка фоновой проверки'
+        try:
+            await fail_check(db, check_id, reason)
+        except Exception:
+            log.error('check_id=%s: не удалось записать FAILED', check_id)
+        raise
 
     await _deliver_report(
         bot=bot,

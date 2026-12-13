@@ -20,6 +20,30 @@ def settings(tmp_path):
     return Settings(BOT_TOKEN="test", DB_PATH=tmp_path / "test.sqlite3")
 
 
+@pytest.mark.parametrize('status', ['failed', 'done'])
+async def test_empty_snapshot_fails(settings, status):
+    from unittest.mock import AsyncMock
+    from ruprobe_bot.agent_client import JobSnapshot
+    from ruprobe_bot.models import Check
+    from ruprobe_bot.service import run_check
+
+    db = Database(settings)
+    try:
+        await db.create_all()
+        point = await db.ensure_observation_point()
+        key = await create_check(db, target_value='test.example', target_kind=TargetKind.DOMAIN,
+                                 observation_point_id=point.id)
+        agent = AsyncMock()
+        agent.run_job.return_value = ('job', JobSnapshot('job', status))
+        report = await run_check(db, agent, settings, targets=['test.example'], check_id=key,
+                                 observation_point_id=point.id)
+        async with db.session() as session:
+            assert (await session.get(Check, key)).status == report.status == CheckStatus.FAILED
+            assert report.error
+    finally:
+        await db.dispose()
+
+
 async def test_wal_and_busy_timeout_are_set(settings):
     db = Database(settings)
     try:

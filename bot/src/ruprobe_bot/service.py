@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from ipaddress import ip_address
@@ -179,6 +182,8 @@ async def fail_check(db: Database, check_id: int, error: str) -> None:
         check = await session.get(Check, check_id)
         if check is None:
             return
+        if check.status in (CheckStatus.DONE, CheckStatus.FAILED):
+            return
         check.status = CheckStatus.FAILED
         check.error = error
         check.finished_at = datetime.now(timezone.utc)
@@ -189,6 +194,16 @@ async def save_results(
     db: Database, check_id: int, snapshot: JobSnapshot, registry_hit: RegistryHit | None = None
 ) -> list[TargetReport]:
     """Классифицирует факты и сохраняет результаты вместе с вердиктами."""
+    if snapshot.status != 'done' or snapshot.error:
+        raise AgentError(snapshot.error or 'Агент не завершил измерение')
+    if (not isinstance(snapshot.results, list) or not snapshot.results
+            or len(snapshot.results) != snapshot.progress.total
+            or snapshot.progress.completed != snapshot.progress.total):
+        raise AgentError('Агент вернул пустой или неполный набор результатов')
+    for item in snapshot.results:
+        if (not isinstance(item, dict) or not isinstance(item.get('target'), str)
+                or not item['target'].strip() or not isinstance(item.get('facts'), dict)):
+            raise AgentError('Некорректная строка результата измерения')
     reports: list[TargetReport] = []
 
     async with db.session() as session:
@@ -337,7 +352,11 @@ async def run_check(
 ) -> CheckReport:
     """Полный цикл: задание → опрос → классификация → запись."""
     probes = probes or DEFAULT_PROBES
-    target_kind = target_kind_for(targets[0])
+    log = logging.getLogger(__name__)
+
+    async def accepted(job_id: str) -> None:
+        await mark_check_running(db, check_id, job_id, message_id=None)
+        log.info('check_id=%s job_id=%s', check_id, job_id)
 
     started = datetime.now(timezone.utc)
     try:
@@ -351,32 +370,35 @@ async def run_check(
             poll_interval=settings.poll_interval_s,
             poll_timeout=settings.poll_timeout_s,
             on_progress=on_progress,
+            on_accepted=accepted,
         )
-    except AgentJobLost as exc:
-        # Агент перезапустился посреди проверки. Это ожидаемый сценарий, и его
-        # надо честно показать как провал, а не ждать вечно.
-        await fail_check(db, check_id, f"Агент потерял задание: {exc}")
+        if snapshot.job_id != job_id:
+            raise AgentError('Ответ относится к другому заданию')
+        reports = await save_results(db, check_id, snapshot, registry_hit=registry_hit)
+    except (Exception, asyncio.CancelledError) as exc:
+        if isinstance(exc, asyncio.CancelledError):
+            reason = 'Измерение отменено'
+        elif isinstance(exc, AgentJobLost):
+            reason = 'Агент потерял задание'
+        elif isinstance(exc, AgentError):
+            reason = str(exc) or 'Ошибка агента'
+        else:
+            reason = 'Ошибка обработки или записи измерения'
+            log.error('check_id=%s failure=%s', check_id, type(exc).__name__)
+        try:
+            await fail_check(db, check_id, reason)
+        except Exception:
+            log.error('check_id=%s: не удалось записать FAILED', check_id)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return CheckReport(
             check_id=check_id,
             status=CheckStatus.FAILED,
             observation="",
-            error=str(exc),
+            error=reason,
             started_at=started,
             finished_at=datetime.now(timezone.utc),
         )
-    except AgentError as exc:
-        await fail_check(db, check_id, str(exc))
-        return CheckReport(
-            check_id=check_id,
-            status=CheckStatus.FAILED,
-            observation="",
-            error=str(exc),
-            started_at=started,
-            finished_at=datetime.now(timezone.utc),
-        )
-
-    await mark_check_running(db, check_id, job_id, message_id=None)
-    reports = await save_results(db, check_id, snapshot, registry_hit=registry_hit)
 
     return CheckReport(
         check_id=check_id,
