@@ -7,6 +7,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from ruprobe_bot import handlers, service
+from ruprobe_bot.classifier import classify
+from ruprobe_bot.models import TargetKind
 
 from aiogram.types import InputRichMessage
 
@@ -141,3 +147,79 @@ def test_dominant_class_picks_weightiest():
 def test_every_class_has_a_label():
     for klass in VerdictClass:
         assert class_label(klass)
+
+
+def formats(report):
+    return (build_short_report(report, observation=report.observation),
+            str(build_rich_message(report, observation=report.observation).model_dump()))
+
+
+@pytest.mark.parametrize('reason,expected', [('', 'причина не указана'),
+    ('overall deadline exceeded', 'истекло общее время проверки'), ('new: reason', 'new: reason')])
+def test_domain_without_https(reason, expected):
+    raw = {'tcp': {'connected': True, 'rtt_ms': 167.521},
+           'neighbors': {'alive': 0, 'dead': 16, 'probed': 16},
+           'diagnostics': {'errors': [f'skipped: tls_full: {reason}']}}
+    report = make_report(0)
+    kind = handlers._target_kind('a-b.example')
+    assert kind is TargetKind.DOMAIN
+    report.reports.append(TargetReport('a-b.example', kind.value, classify(raw), raw=raw,
+        rtt_ms=167.521, neighbors_alive=0, neighbors_dead=16, neighbors_probed=16,
+        skipped_probes=service._format_skipped(service.parse_skipped(raw))))
+    for text in formats(report):
+        for part in (report.observation, 'недостаточно данных', '168 мс', '0/16', 'tls_full', expected, 'TCP-соединение установлено'):
+            assert part in text
+        assert '0%' not in text and 'TCP не установился' not in text
+    assert 'уверенность —' in formats(report)[0]
+
+
+@pytest.mark.parametrize('status,word', [(200, 'ответ'), (302, 'перенаправление'), (403, 'ошибка HTTP'), (503, 'ошибка HTTP')])
+def test_http_meaning(status, word):
+    raw = {'tcp': {'connected': True}, 'tls_full': {'tls_handshake': True, 'http_status': status}}
+    report = make_report(0)
+    report.reports.append(TargetReport('a-b.example', 'domain', classify(raw), raw=raw))
+    for text in formats(report):
+        assert word in text and f'HTTP {status}' in text and report.observation in text
+        assert 'сетевой отказ' not in text
+        if status == 302:
+            assert 'HTTPS доступен' not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('count', [1, 3])
+async def test_fallback_once(count):
+    report = make_report(count)
+    report.reports[0].classification = Classification(VerdictClass.INSUFFICIENT_DATA, 0)
+    report.reports[0].skipped_probes = ['tls_full — неизвестная причина']
+    if count > 1:
+        for text in formats(report):
+            assert 'Основной вывод' not in text
+            assert 'недостаточно данных: 1' in text and f'{class_label(VerdictClass.BLOCK_SNI)}: 2' in text
+    report.reports[0].skipped_probes.append('x' * 40000)
+    bot = AsyncMock()
+    bot.send_rich_message.side_effect = RuntimeError('unsupported')
+    await handlers._deliver_report(bot=bot, report=report, observation=report.observation, chat_id=1, status_message_id=2)
+    bot.send_rich_message.assert_awaited_once()
+    rich = bot.send_rich_message.await_args.kwargs['rich_message']
+    assert message_char_count(rich) <= 32768 and len(rich.blocks) <= 500
+    assert 'неизвестная причина' in str(rich.model_dump())
+    assert all(len(row) <= 20 for block in rich.blocks for row in getattr(block, 'cells', []))
+    bot.send_message.assert_awaited_once()
+    text = bot.send_message.await_args.kwargs['text']
+    assert len(text) <= 4096 and report.observation in text and 'неизвестная причина' in text
+
+
+@pytest.mark.asyncio
+async def test_four_inputs(monkeypatch):
+    start = AsyncMock()
+    monkeypatch.setattr(handlers, '_start_probe', start)
+    router = handlers.build_router(Mock(), Mock())
+    callbacks = {h.callback.__name__: h.callback for h in router.message.handlers}
+    state = AsyncMock()
+    message = AsyncMock(text='/check a-b.example')
+    await callbacks['handle_check_command'](message, state)
+    message.text = 'a-b.example'
+    await callbacks['handle_target'](message, state)
+    await callbacks['handle_fallback'](message, state)
+    await router.callback_query.handlers[0].callback(AsyncMock(data='quick:a-b.example', message=message), state)
+    assert [c.args[1] for c in start.await_args_list] == ['a-b.example'] * 4

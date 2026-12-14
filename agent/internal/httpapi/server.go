@@ -94,7 +94,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		scope = s.cfg.NeighborScope
 	}
 
-	id, err := s.queue.Submit(queue.Volume{
+	state, err := s.queue.Accept(queue.Volume{
 		Targets:         req.Targets,
 		Probes:          kinds,
 		TimeoutMS:       timeoutMS,
@@ -109,8 +109,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	state, _ := s.queue.Get(id)
-	writeJSON(w, http.StatusAccepted, batchResponse{JobID: id, Total: state.Progress.Total})
+	writeJSON(w, http.StatusAccepted, batchResponse{JobID: state.JobID, Total: state.Progress.Total})
 }
 
 func (s *Server) handleJob(w http.ResponseWriter, r *http.Request) {

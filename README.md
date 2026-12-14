@@ -44,16 +44,26 @@ cd agent
 go run ./cmd/agent
 ```
 
-Бот:
+Бот (из корня проекта):
 
 ```powershell
-cd bot
-$env:BOT_TOKEN = "..."
-$env:AGENT_URL = "http://127.0.0.1:8080"
-$env:DB_PATH = "..\.tmp\ruprobe.sqlite3"
-python -m alembic upgrade head
+$env:PYTHONPATH = "$PWD\bot\src"
+python -m alembic -c bot/alembic.ini upgrade head
 python -m ruprobe_bot.main
 ```
+
+Из `bot` задайте `$env:PYTHONPATH = "$PWD\src"` и уберите `-c bot/alembic.ini`.
+В обоих случаях заполните `BOT_TOKEN` в корневом `.env`; `bot/.env` не читается.
+Переменные процесса приоритетнее файла. Относительные `DB_PATH` и `REGISTRY_CACHE_PATH`
+считаются от корня (по умолчанию `.tmp/ruprobe.sqlite3` и `.tmp/registry_cache.txt`).
+Перед обновлением укажите абсолютный путь к существующей SQLite, особенно если раньше
+использовали `..\.tmp` из `bot`. Файлы автоматически не переносятся.
+Для тестов `ALEMBIC_DATABASE_URL` в окружении процесса заменяет путь только у Alembic
+с предупреждением; перед обычным запуском удалите эту переменную.
+
+Compose фиксирует `AGENT_URL=http://agent:8080`, БД `/data/ruprobe.sqlite3` и кэш
+`/data/registry_cache.txt` на томе `ruprobe-data`, независимо от локальных путей.
+Настройки сервиса `agent` фиксированы в `compose.yaml`; `THROUGHPUT_BYTES` передаётся боту.
 
 ## Что можно проверять
 

@@ -22,9 +22,9 @@ from datetime import datetime, timezone
 from sqlalchemy import select, update
 
 from .agent_client import AgentClient, AgentError, AgentJobLost, JobSnapshot
-from .classifier import Classification, classify
+from .classifier import Classification, classify, parse_skipped
 from .db import Database
-from .registry import RegistryHit, registry_note_for
+from .registry import BlockRegistry, RegistryHit, registry_note_for
 from .models import (
     Check,
     CheckStatus,
@@ -41,7 +41,7 @@ from .settings import Settings
 # SNI с IP как SNI невалиден, throughput без живого сервиса — шум.
 # tcp_alt_ports и udp нужны для IP: без них нельзя развести правило
 # по порту и правило по адресу, и не проверяется блокировка транспорта.
-DOMAIN_PROBES = ["dns", "doh", "tcp", "tcp_alt_ports", "sni", "sni_control", "tls_full", "throughput", "udp", "icmp", "neighbors"]
+DOMAIN_PROBES = ["dns", "tcp", "icmp", "tls_full"]
 NET_PROBES = ["tcp", "tcp_alt_ports", "udp", "icmp", "neighbors"]
 # Для CIDR/RANGE соседи не нужны на каждую цель: они берутся один раз
 # на префикс, иначе шум.
@@ -70,19 +70,25 @@ class TargetReport:
     kind: str
     classification: Classification
     rtt_ms: float | None = None
-    reset_received: bool = False
-    timeout_happened: bool = False
-    tls_reset_received: bool = False
-    tls_timeout_happened: bool = False
+    reset_received: bool | None = None
+    timeout_happened: bool | None = None
+    tls_reset_received: bool | None = None
+    tls_timeout_happened: bool | None = None
     throughput_bps: float | None = None
     retransmits: int | None = None
-    neighbors_alive: int = 0
-    neighbors_dead: int = 0
-    neighbors_probed: int = 0
+    neighbors_alive: int | None = None
+    neighbors_dead: int | None = None
+    neighbors_probed: int | None = None
     icmp_method: str = ""
     skipped_probes: list[str] = field(default_factory=list)
     registry_note: str = ""
     raw: dict = field(default_factory=dict)
+    check_id: int | None = None
+    observation_point_id: int | None = None
+    observed_at: datetime | None = None
+    source: str = 'go-agent'
+    complete: bool | None = None
+    district: str = ''
 
 
 @dataclass(slots=True)
@@ -190,32 +196,217 @@ async def fail_check(db: Database, check_id: int, error: str) -> None:
         await session.commit()
 
 
+def _format_skipped(skipped: list[tuple[str, str]]) -> list[str]:
+    descriptions = {
+        'overall deadline exceeded': 'истекло общее время проверки',
+        'tcp not connected': 'TCP не установился',
+        '': 'причина не указана',
+    }
+    groups: dict[str, list[str]] = {}
+    for name, reason in skipped:
+        groups.setdefault(reason, []).append(name)
+    return [f"{', '.join(names)} — {descriptions.get(reason, reason)}"
+            for reason, names in groups.items()]
+
+
+def _any_flag(*values: bool | None) -> bool | None:
+    present = [value for value in values if value is not None]
+    return any(present) if present else None
+
+
+def _addresses(values) -> tuple[list[str], list[str]]:
+    families = {4: {}, 6: {}}
+    for value in values if isinstance(values, list) else []:
+        if not isinstance(value, str) or '%' in value:
+            continue
+        try:
+            addr = ip_address(value.strip())
+        except ValueError:
+            continue
+        families[addr.version][str(addr)] = None
+    return list(families[4]), list(families[6])
+
+
+def _dns(raw: dict) -> tuple[list[str], list[str]]:
+    dns = raw.get('dns')
+    if not isinstance(dns, dict):
+        return [], []
+    values = dns.get('addresses')
+    combined = list(values) if isinstance(values, list) else []
+    for answer in dns.get('answers') or []:
+        if isinstance(answer, dict) and isinstance(answer.get('addresses'), list):
+            combined.extend(answer['addresses'])
+    return _addresses(combined)
+
+
+def _location(record: dict) -> str:
+    parts = []
+    for part in [record.get('country'), *(record.get('subdivisions') or []), record.get('city')]:
+        names = (part or {}).get('names') or {}
+        name = names.get('ru') or names.get('en') or (part or {}).get('iso_code')
+        if isinstance(name, str) and name not in parts:
+            parts.append(name)
+    return ', '.join(parts)
+
+
+def _enrich(addresses: dict[str, dict], registry: BlockRegistry | None, settings: Settings | None):
+    log = logging.getLogger(__name__)
+    for ip, fields in addresses.items():
+        if registry is not None and ':' not in ip:
+            try:
+                fields['registry'] = registry.lookup_ip(ip).snapshot()
+            except Exception:
+                fields['registry'] = RegistryHit(False).snapshot()
+                log.warning('registry lookup failed')
+    if not settings or not addresses:
+        return
+    for kind, path in [('asn', settings.mmdb_asn), ('city', settings.mmdb_city)]:
+        if not path:
+            continue
+        try:
+            import maxminddb
+            with maxminddb.open_database(path) as reader:
+                for ip, fields in addresses.items():
+                    try:
+                        row = reader.get(ip) or {}
+                        if kind == 'city':
+                            if location := _location(row):
+                                fields['location'] = location
+                        else:
+                            number = row.get('autonomous_system_number')
+                            org = row.get('autonomous_system_organization')
+                            if type(number) is int:
+                                fields['asn'] = number
+                            if isinstance(org, str):
+                                fields['organization'] = org
+                    except Exception:
+                        log.debug('MMDB %s record unavailable', kind)
+        except Exception:
+            log.warning('MMDB %s unavailable', kind)
+
+
+def _reference(raw: dict) -> dict:
+    ref = raw.get('reference')
+    return ref if isinstance(ref, dict) and ref.get('version') == 1 else {}
+
+
+def dns_text(raw: dict) -> str:
+    """Plain text from saved data only, including pre-v1 DNS facts."""
+    ref = _reference(raw)
+    v4, v6 = (ref.get('ipv4', []), ref.get('ipv6', [])) if ref else _dns(raw)
+    direct = ref.get('direct', False)
+    lines = []
+    if not v4 and not v6:
+        lines.append('Нет данных DNS')
+    elif not direct:
+        if not v4:
+            lines.append('В ответе DNS нет IPv4')
+        lines.append('Ответ DNS не подтверждает адрес HTTPS-соединения.')
+    for ip in [*v4, *v6]:
+        fields = ref.get('addresses', {}).get(ip, {})
+        parts = [f"IPv{6 if ':' in ip else 4}: {ip}"]
+        if 'asn' in fields:
+            parts.append(f"AS{fields['asn']}")
+        if fields.get('organization'):
+            parts.append(f"Организация сети: {fields['organization']}")
+        if fields.get('location'):
+            parts.append(f"Примерно: {fields['location']}")
+        lines.append(' · '.join(parts))
+        if note := fields.get('registry', {}).get('note'):
+            lines.append(note)
+    if not ref and isinstance(raw.get('registry'), dict):
+        old = raw['registry']
+        if 'listed' in old:
+            age = ((raw.get('diagnostics') or {}).get('registry') or {}).get('list_age_s')
+            lines.append(registry_note_for(RegistryHit(**{**old, 'list_age_s': age})))
+    return '\n'.join(lines)
+
+
+def report_from_result(result: ProbeResult, classification: Classification, *,
+                       observation_point_id: int | None = None,
+                       observed_at: datetime | None = None) -> TargetReport:
+    raw = result.raw
+    ref = _reference(raw)
+    stamp = observed_at or result.created_at
+    if ref.get('observed_at'):
+        stamp = datetime.fromisoformat(ref['observed_at'])
+    if stamp is not None:
+        stamp = stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+    tcp = raw.get('tcp') or {}
+    tls = raw.get('tls_full') or {}
+    sni = raw.get('sni') or {}
+    neighbors = raw.get('neighbors') or {}
+    return TargetReport(
+        target=result.target_value, kind=result.target_kind, classification=classification,
+        check_id=result.check_id, observation_point_id=ref.get('observation_point_id', observation_point_id),
+        observed_at=stamp, source=ref.get('source', 'go-agent'), complete=ref.get('complete'),
+        district=ref.get('district', ''), raw=raw, rtt_ms=result.rtt_ms,
+        reset_received=tcp.get('reset_received'), timeout_happened=tcp.get('timeout_happened'),
+        tls_reset_received=_any_flag(tls.get('reset_received'), sni.get('reset_received')),
+        tls_timeout_happened=_any_flag(tls.get('timeout_happened'), sni.get('silent_drop')),
+        throughput_bps=result.throughput_bps, retransmits=result.retransmits,
+        neighbors_alive=neighbors.get('alive'), neighbors_dead=neighbors.get('dead'),
+        neighbors_probed=neighbors.get('probed'), icmp_method=str((raw.get('icmp') or {}).get('method') or ''),
+        skipped_probes=_format_skipped(parse_skipped(raw)),
+    )
+
+
 async def save_results(
-    db: Database, check_id: int, snapshot: JobSnapshot, registry_hit: RegistryHit | None = None
+    db: Database, check_id: int, snapshot: JobSnapshot, registry_hit: RegistryHit | None = None,
+    *, registry: BlockRegistry | None = None, settings: Settings | None = None,
 ) -> list[TargetReport]:
     """Классифицирует факты и сохраняет результаты вместе с вердиктами."""
-    if snapshot.status != 'done' or snapshot.error:
+    failed = snapshot.status == 'failed'
+    if not failed and (snapshot.status != 'done' or snapshot.error):
         raise AgentError(snapshot.error or 'Агент не завершил измерение')
-    if (not isinstance(snapshot.results, list) or not snapshot.results
-            or len(snapshot.results) != snapshot.progress.total
-            or snapshot.progress.completed != snapshot.progress.total):
+    if not isinstance(snapshot.results, list):
+        raise AgentError('Некорректный набор результатов')
+    if not failed and (not snapshot.results or len(snapshot.results) != snapshot.progress.total
+                       or snapshot.progress.completed != snapshot.progress.total):
         raise AgentError('Агент вернул пустой или неполный набор результатов')
     for item in snapshot.results:
         if (not isinstance(item, dict) or not isinstance(item.get('target'), str)
                 or not item['target'].strip() or not isinstance(item.get('facts'), dict)):
             raise AgentError('Некорректная строка результата измерения')
     reports: list[TargetReport] = []
+    observed = datetime.now(timezone.utc)
+    addresses: dict[str, dict] = {}
+    references = []
+    for item in snapshot.results:
+        target = item['target']
+        direct = target_kind_for(target) is TargetKind.NET
+        v4, v6 = _addresses([target]) if direct else _dns(item['facts'])
+        references.append({
+            'version': 1, 'source': 'go-agent', 'observed_at': observed.isoformat(),
+            'district': settings.district if settings else '', 'direct': direct,
+            'complete': not failed and bool(item['facts']) and not item.get('errors'),
+            'ipv4': v4, 'ipv6': v6,
+            'addresses': {ip: addresses.setdefault(ip, {}) for ip in [*v4, *v6]},
+        })
+    if addresses and (registry is not None or settings is not None):
+        await asyncio.to_thread(_enrich, addresses, registry, settings)
 
     async with db.session() as session:
         check = await session.get(Check, check_id)
         if check is None:
             raise ValueError(f"check {check_id} not found")
 
-        for item in snapshot.results:
-            raw = item.get("facts") or {}
-            # Реестр — аннотация, не сигнал: в факты кладётся как отдельный ключ,
-            # классификатор весов от него не получает.
-            if registry_hit is not None:
+        for index, (item, ref) in enumerate(zip(snapshot.results, references)):
+            raw = dict(item['facts'])
+            diagnostics = {'errors': item['errors']} if 'errors' in item else {}
+            if diagnostics:
+                raw['diagnostics'] = diagnostics
+            classification = None if failed else classify(raw)
+            ref['observation_point_id'] = check.observation_point_id
+            raw = {**raw, 'reference': ref}
+            # Совместимость со старым вызовом: не переносить пометку на соседние строки.
+            legacy = registry is None and registry_hit is not None and index == 0
+            if legacy:
+                diagnostics['registry'] = {
+                    'source': registry_hit.source,
+                    'checked_at': registry_hit.checked_at.isoformat() if registry_hit.checked_at else None,
+                    'list_age_s': registry_hit.list_age_s,
+                }
                 raw = {
                     **raw,
                     "registry": {
@@ -223,13 +414,16 @@ async def save_results(
                         "source": registry_hit.source,
                         "prefix": registry_hit.prefix,
                         "known": registry_hit.known,
+                        "applicable": registry_hit.applicable,
+                        "complete": registry_hit.complete,
+                        "sources": list(registry_hit.sources),
+                        "legacy": registry_hit.legacy,
                     },
                 }
-            classification = classify(raw)
+            if diagnostics:
+                raw['diagnostics'] = diagnostics
             tcp = raw.get("tcp") or {}
             throughput = raw.get("throughput") or {}
-            icmp = raw.get("icmp") or {}
-            neighbors = raw.get("neighbors") or {}
             tls_full = raw.get("tls_full") or {}
             sni = raw.get("sni") or {}
 
@@ -258,6 +452,8 @@ async def save_results(
                 raw=raw,
             )
             session.add(probe_result)
+            if classification is None:
+                continue
             await session.flush()
 
             session.add(
@@ -270,45 +466,16 @@ async def save_results(
                 )
             )
 
-            skipped = []
-            groups: dict[str, list[str]] = {}
-            for line in item.get("errors") or []:
-                if line.startswith("skipped: "):
-                    name, _, reason = line.removeprefix("skipped: ").partition(":")
-                    groups.setdefault(reason.strip(), []).append(name.strip())
-            for reason, names in groups.items():
-                description = {
-                    "overall deadline exceeded": "истекло общее время проверки",
-                    "tcp not connected": "TCP не установился",
-                }.get(reason, reason or "причина не указана")
-                skipped.append(f"{', '.join(names)} — {description}")
-            reports.append(
-                TargetReport(
-                    target=probe_result.target_value,
-                    kind=probe_result.target_kind,
-                    classification=classification,
-                    rtt_ms=probe_result.rtt_ms,
-                    reset_received=bool(tcp.get("reset_received")),
-                    timeout_happened=bool(tcp.get("timeout_happened")),
-                    tls_reset_received=bool(tls_full.get("reset_received") or sni.get("reset_received")),
-                    tls_timeout_happened=bool(tls_full.get("timeout_happened") or sni.get("silent_drop")),
-                    throughput_bps=probe_result.throughput_bps,
-                    retransmits=probe_result.retransmits,
-                    neighbors_alive=int(neighbors.get("alive") or 0),
-                    neighbors_dead=int(neighbors.get("dead") or 0),
-                    neighbors_probed=int(neighbors.get("probed") or 0),
-                    icmp_method=str(icmp.get("method") or ""),
-                    skipped_probes=skipped,
-                    registry_note=registry_note_for(
-                        registry_hit, classification.klass.value
-                    ),
-                    raw=raw,
-                )
-            )
+            report = report_from_result(probe_result, classification)
+            if legacy:
+                report.registry_note = registry_note_for(registry_hit)
+            reports.append(report)
 
-        check.status = CheckStatus.DONE
+        check.status = CheckStatus.FAILED if failed else CheckStatus.DONE
+        if failed:
+            check.error = snapshot.error or 'Агент не завершил измерение'
         check.finished_at = datetime.now(timezone.utc)
-        check.summary = _build_summary(reports)
+        check.summary = None if failed else _build_summary(reports)
         await session.commit()
 
     return reports
@@ -320,10 +487,10 @@ def _first_rtt(tcp: dict, raw: dict) -> float | None:
     Отсутствие значения не подменяется нулём: ноль означал бы «мгновенно»,
     а это другое утверждение.
     """
-    if tcp.get("rtt_ms"):
+    if tcp.get("rtt_ms") is not None:
         return float(tcp["rtt_ms"])
     icmp = raw.get("icmp") or {}
-    if icmp.get("rtt_ms"):
+    if icmp.get("rtt_ms") is not None:
         return float(icmp["rtt_ms"])
     return None
 
@@ -348,6 +515,7 @@ async def run_check(
     probes: list[str] | None = None,
     port: int | None = None,
     registry_hit: RegistryHit | None = None,
+    registry: BlockRegistry | None = None,
     on_progress: Callable[[JobSnapshot], object] | None = None,
 ) -> CheckReport:
     """Полный цикл: задание → опрос → классификация → запись."""
@@ -374,7 +542,8 @@ async def run_check(
         )
         if snapshot.job_id != job_id:
             raise AgentError('Ответ относится к другому заданию')
-        reports = await save_results(db, check_id, snapshot, registry_hit=registry_hit)
+        reports = await save_results(db, check_id, snapshot, registry_hit=registry_hit,
+                                     registry=registry, settings=settings)
     except (Exception, asyncio.CancelledError) as exc:
         if isinstance(exc, asyncio.CancelledError):
             reason = 'Измерение отменено'
@@ -400,9 +569,11 @@ async def run_check(
             finished_at=datetime.now(timezone.utc),
         )
 
+    failed = snapshot.status == 'failed'
     return CheckReport(
         check_id=check_id,
-        status=CheckStatus.DONE,
+        status=CheckStatus.FAILED if failed else CheckStatus.DONE,
+        error=(snapshot.error or 'Агент не завершил измерение') if failed else None,
         observation="",
         reports=reports,
         started_at=started,
@@ -433,6 +604,7 @@ __all__ = [
     "CIDR_PROBES",
     "RANGE_PROBES",
     "probes_for",
+    "parse_skipped",
     "target_kind_for",
     "CheckReport",
     "TargetReport",
@@ -443,5 +615,7 @@ __all__ = [
     "mark_stale_checks_failed",
     "run_check",
     "save_results",
+    "report_from_result",
+    "dns_text",
     "VerdictClass",
 ]

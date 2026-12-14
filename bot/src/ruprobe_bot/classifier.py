@@ -49,7 +49,55 @@ class Classification:
         return [s.as_dict() for s in self.signals]
 
 
+def parse_skipped(raw: dict) -> list[tuple[str, str]]:
+    errors = (raw.get('diagnostics') or {}).get('errors') or []
+    skipped = []
+    for line in errors:
+        if isinstance(line, str) and line.startswith('skipped:'):
+            name, _, reason = line.removeprefix('skipped:').partition(':')
+            if name.strip():
+                skipped.append((name.strip(), reason.strip()))
+    return skipped
+
+
+def https_detail(raw: dict) -> str:
+    tls = raw.get('tls_full') or {}
+    code = tls.get('http_status')
+    if isinstance(code, int) and 200 <= code < 600:
+        if code < 300:
+            return f'успешный ответ HTTP {code}'
+        if code < 400:
+            return f'перенаправление HTTP {code}'
+        return f'ошибка HTTP {code}'
+    if not tls and ('tls_full', 'overall deadline exceeded') in parse_skipped(raw):
+        return 'Проверка HTTPS не завершена: истекло время задания'
+    error = str(tls.get('error') or '').lower()
+    if 'context canceled' in error:
+        return 'Проверка HTTPS отменена'
+    if 'x509:' in error or 'failed to verify certificate' in error:
+        return 'Ошибка проверки сертификата HTTPS'
+    if tls.get('timeout_happened') or 'deadline exceeded' in error:
+        return 'Таймаут запроса HTTPS'
+    return ''
+
+
 def classify(raw: dict[str, Any]) -> Classification:
+    result = _classify_network(raw)
+    detail = https_detail(raw)
+    if not detail:
+        return result
+    tls = raw.get('tls_full') or {}
+    if not tls or 'context canceled' in str(tls.get('error') or '').lower():
+        if result.klass not in (VerdictClass.DNS_INTERFERENCE, VerdictClass.DEGRADATION):
+            result.klass = VerdictClass.INSUFFICIENT_DATA
+            result.confidence = 0.0
+        result.signals.append(Signal('https_incomplete', detail))
+    elif not tls.get('http_status'):
+        result.signals.append(Signal('https_error', detail))
+    return result
+
+
+def _classify_network(raw: dict[str, Any]) -> Classification:
     """Классифицирует набор фактов одного ProbeResult.
 
     `raw` — это Facts из ответа агента: ключи dns, doh, tcp, tcp_alt_ports,
@@ -144,7 +192,7 @@ def classify(raw: dict[str, Any]) -> Classification:
         )
         if control_ok:
             signals.append(
-                Signal("control_sni_ok", "Тот же адрес с другим SNI отвечает: блокировка по домену, а не по адресу", 0.35)
+                Signal("control_sni_ok", "Тот же адрес с другим SNI отвечает", 0.35)
             )
         if not tls_full.get("tls_handshake") and tls_full.get("timeout_happened"):
             signals.append(
@@ -181,7 +229,7 @@ def classify(raw: dict[str, Any]) -> Classification:
         return degraded
 
     # --- 2.1 тупая блокировка по L3/L4 ---------------------------------------
-    if not tcp_ok:
+    if not tcp_ok and not tls_full.get('http_status'):
         if tcp.get("timeout_happened"):
             signals.append(Signal("syn_no_answer", "SYN ушёл, ответа нет: соединение не устанавливается", 0.4))
         if tcp.get("reset_received"):

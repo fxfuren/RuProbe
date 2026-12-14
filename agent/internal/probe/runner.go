@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"strconv"
@@ -172,7 +173,8 @@ type Options struct {
 	NeighborScope string
 	Workers       int
 	// OnProbe вызывается перед каждым зондом: для прогресса внутри цели.
-	OnProbe func(string)
+	OnProbe     func(string)
+	OnProbeDone func(Kind, time.Duration, string)
 }
 
 // DefaultPorts — порты для зонда tcp_alt_ports: правило по порту против правила по IP.
@@ -185,6 +187,10 @@ var DefaultPorts = []int{443, 80, 8080, 8443}
 // зондов. Независимые зонды идут параллельно, зависимые (sni/tls/throughput)
 // запускаются только если TCP установился (fast-fail).
 func Run(ctx context.Context, opts Options) Result {
+	return run(ctx, opts, nil, runUDP)
+}
+
+func run(ctx context.Context, opts Options, roots *x509.CertPool, udp func(context.Context, string, int, string, time.Duration) *UDPFacts) Result {
 	started := time.Now()
 	res := Result{
 		Target:    opts.Target.Raw,
@@ -213,9 +219,23 @@ func Run(ctx context.Context, opts Options) Result {
 
 	runCtx, cancel := context.WithTimeout(ctx, deadline)
 	defer cancel()
-	mark := func(k Kind) {
+	mark := func(k Kind) func(bool) {
 		if opts.OnProbe != nil {
 			opts.OnProbe(string(k))
+		}
+		start := time.Now()
+		return func(failed bool) {
+			if opts.OnProbeDone == nil {
+				return
+			}
+			reason := "completed"
+			if failed {
+				reason = "error"
+			}
+			if err := runCtx.Err(); err != nil {
+				reason = err.Error()
+			}
+			opts.OnProbeDone(k, time.Since(start), reason)
 		}
 	}
 	skip := func(k Kind, reason string) {
@@ -231,71 +251,100 @@ func Run(ctx context.Context, opts Options) Result {
 	var udpFacts *UDPFacts
 	var icmpFacts *ICMPFacts
 	var neighborsFacts *NeighborsFacts
+	var tlsFacts *TLSFacts
+	var tlsSkip string
+	checkHTTPS := func() {
+		if !want(KindTLSFull) {
+			return
+		}
+		switch {
+		case runCtx.Err() == context.Canceled:
+			tlsSkip = "context canceled"
+		case runCtx.Err() != nil:
+			tlsSkip = "overall deadline exceeded"
+		case want(KindTCP) && !tcpFacts.Connected:
+			tlsSkip = "tcp not connected"
+		default:
+			done := mark(KindTLSFull)
+			tlsFacts = runTLSFull(runCtx, host, port, sni, deadline, roots)
+			done(tlsFacts.Error != "")
+		}
+	}
 
 	if want(KindDNS) && opts.Target.Kind == TargetDomain {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindDNS)
+			done := mark(KindDNS)
 			dnsFacts = runDNS(runCtx, opts.Target.Host)
+			done(false)
 		}()
 	}
 	if want(KindDoH) && opts.Target.Kind == TargetDomain {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindDoH)
+			done := mark(KindDoH)
 			dohFacts = runDoH(runCtx, opts.Target.Host)
+			done(false)
 		}()
 	}
 	if want(KindTCP) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindTCP)
+			done := mark(KindTCP)
 			f := tcpDial(runCtx, host, port, deadline)
 			tcpFacts = &f
+			done(!f.Connected)
+			checkHTTPS()
 		}()
+	} else if want(KindTLSFull) {
+		wg.Go(checkHTTPS)
 	}
 	if want(KindTCPAltPorts) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindTCPAltPorts)
+			done := mark(KindTCPAltPorts)
 			for _, p := range DefaultPorts {
 				if p == port {
 					continue
 				}
 				altPorts = append(altPorts, tcpDial(runCtx, host, p, deadline))
 			}
+			done(false)
 		}()
 	}
 	if want(KindUDP) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindUDP)
-			udpFacts = runUDP(runCtx, host, 443, "quic", deadline)
+			done := mark(KindUDP)
+			udpFacts = udp(runCtx, host, 443, "quic", deadline)
+			done(udpFacts.Error != "")
 		}()
 	}
 	if want(KindICMP) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindICMP)
+			done := mark(KindICMP)
 			icmpFacts = runICMP(runCtx, host, 3, deadline)
+			done(icmpFacts.Error != "")
 		}()
 	}
 	if want(KindNeighbors) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			mark(KindNeighbors)
+			done := mark(KindNeighbors)
 			scope := opts.NeighborScope
 			if scope == "" {
 				scope = "/24"
 			}
 			neighborsFacts = runNeighbors(runCtx, host, scope, opts.NeighborLimit, opts.Workers, deadline)
+			done(false)
 		}()
 	}
 	wg.Wait()
@@ -307,12 +356,16 @@ func Run(ctx context.Context, opts Options) Result {
 	res.Facts.UDP = udpFacts
 	res.Facts.ICMP = icmpFacts
 	res.Facts.Neighbors = neighborsFacts
+	res.Facts.TLSFull = tlsFacts
+	if tlsSkip != "" {
+		skip(KindTLSFull, tlsSkip)
+	}
 
 	// Фаза 2 — зависимые зонды: только если TCP установился.
 	// Если TCP не запрашивался, гейт не применяется.
 	tcpRequested := want(KindTCP)
 	tcpOK := !tcpRequested || (tcpFacts != nil && tcpFacts.Connected)
-	dependent := []Kind{KindSNI, KindSNIControl, KindTLSFull, KindThroughput}
+	dependent := []Kind{KindSNI, KindSNIControl, KindThroughput}
 	if !tcpOK {
 		for _, k := range dependent {
 			if want(k) {
@@ -321,24 +374,23 @@ func Run(ctx context.Context, opts Options) Result {
 		}
 	} else if runCtx.Err() == nil {
 		if want(KindSNI) {
-			mark(KindSNI)
+			done := mark(KindSNI)
 			res.Facts.SNI = runSNI(runCtx, host, port, sniOrHost(sni, host), deadline)
+			done(res.Facts.SNI.Error != "")
 		}
 		if want(KindSNIControl) {
-			mark(KindSNIControl)
+			done := mark(KindSNIControl)
 			res.Facts.SNIControl = runSNIControl(runCtx, host, port, sni, deadline)
-		}
-		if want(KindTLSFull) {
-			mark(KindTLSFull)
-			res.Facts.TLSFull = runTLSFull(runCtx, host, port, sni, deadline)
+			done(res.Facts.SNIControl.Error != "")
 		}
 		if want(KindThroughput) {
-			mark(KindThroughput)
+			done := mark(KindThroughput)
 			bytesWanted := opts.ThroughputBytes
 			if bytesWanted <= 0 {
 				bytesWanted = 1 << 20
 			}
 			res.Facts.Throughput = runThroughput(runCtx, host, port, sni, bytesWanted, deadline)
+			done(res.Facts.Throughput.Error != "")
 		}
 	} else {
 		for _, k := range dependent {

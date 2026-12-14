@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
@@ -13,21 +14,23 @@ import (
 
 // runTLSFull — сквозная доступность: полный handshake плюс HTTP(S)-запрос.
 // Основной различитель тот же: RST против timeout.
-func runTLSFull(ctx context.Context, host string, port int, sni string, deadline time.Duration) *TLSFacts {
+func runTLSFull(ctx context.Context, host string, port int, sni string, deadline time.Duration, roots *x509.CertPool) *TLSFacts {
 	facts := &TLSFacts{Host: host, Port: port, SNI: sni}
+	defer func() {
+		if err := ctx.Err(); err != nil && facts.HTTPStatus == 0 {
+			facts.Error = err.Error()
+			facts.TimeoutHappened = err == context.DeadlineExceeded
+		}
+	}()
 	if sni == "" {
 		sni = host
 	}
 	start := time.Now()
 
-	dialer := &net.Dialer{Timeout: deadline}
-	tlsConn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, itoa(port)), &tls.Config{
-		ServerName: sni,
-		// Проверка сертификата не наша задача: мы измеряем доступность,
-		// а не доверие. Скретч-сертификат не должен выглядеть как блокировка.
-		InsecureSkipVerify: true,
-		MinVersion:         tls.VersionTLS12,
-	})
+	dialer := tls.Dialer{NetDialer: &net.Dialer{Timeout: deadline}, Config: &tls.Config{
+		ServerName: sni, RootCAs: roots, MinVersion: tls.VersionTLS12,
+	}}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, itoa(port)))
 	facts.HandshakeMS = msFloat(time.Since(start))
 	if err != nil {
 		facts.Error = err.Error()
@@ -36,13 +39,18 @@ func runTLSFull(ctx context.Context, host string, port int, sni string, deadline
 		facts.TotalMS = msFloat(time.Since(start))
 		return facts
 	}
+	tlsConn := conn.(*tls.Conn)
 	defer tlsConn.Close()
+	if end, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(end)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stop()
 
 	facts.TLSHandshake = true
 	facts.TLSVersion = tlsVersionName(tlsConn.ConnectionState().Version)
 	facts.CipherSuite = tls.CipherSuiteName(tlsConn.ConnectionState().CipherSuite)
 
-	_ = tlsConn.SetDeadline(time.Now().Add(deadline))
 	req := fmt.Sprintf("HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: RuProbe/1.0\r\nConnection: close\r\n\r\n", sni)
 	if _, err := tlsConn.Write([]byte(req)); err != nil {
 		facts.Error = err.Error()
@@ -60,6 +68,8 @@ func runTLSFull(ctx context.Context, host string, port int, sni string, deadline
 		facts.Error = err.Error()
 		facts.ResetReceived = isReset(err)
 		facts.TimeoutHappened = isTimeout(err)
+	} else {
+		facts.Error = "invalid HTTP status line"
 	}
 	facts.TotalMS = msFloat(time.Since(start))
 	return facts

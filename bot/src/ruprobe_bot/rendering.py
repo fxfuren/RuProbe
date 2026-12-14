@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 
 from aiogram.types import (
@@ -25,7 +26,7 @@ from aiogram.types import (
     RichTextItalic,
 )
 
-from .classifier import class_label
+from .classifier import class_label, https_detail
 from .models import VerdictClass
 from .service import CheckReport, TargetReport
 
@@ -105,6 +106,67 @@ def _transport_note(report: TargetReport) -> str:
     return ", ".join(parts) if parts else "—"
 
 
+def _confidence(item: TargetReport) -> str:
+    if item.classification.klass is VerdictClass.INSUFFICIENT_DATA:
+        return '—'
+    return f'{item.classification.confidence:.0%}'
+
+
+def _label(klass: VerdictClass) -> str:
+    return 'получен ответ HTTPS' if klass is VerdictClass.AVAILABLE else class_label(klass)
+
+
+def _result(item: TargetReport) -> str:
+    klass = item.classification.klass
+    detail = https_detail(item.raw)
+    parts = [detail] if detail else []
+    if not detail or klass not in (VerdictClass.AVAILABLE, VerdictClass.HTTP_ERROR):
+        parts.append(_label(klass))
+    errors = (item.raw.get('diagnostics') or {}).get('errors')
+    if item.kind == 'domain' and (item.raw.get('tls_full') or errors):
+        partial = errors or any(
+            fact.get('error') or fact.get('timed_out') or fact.get('timeout_happened')
+            for fact in item.raw.values() if isinstance(fact, dict)
+        )
+        parts.append('Диагностика неполная' if partial else 'Диагностика без известных пропусков')
+    return '; '.join(parts)
+
+
+def _summary(items: list[TargetReport]) -> str:
+    counts = Counter(item.classification.klass for item in items)
+    classes = '; '.join(f'{_label(k)}: {n}' for k, n in counts.most_common())
+    return f'Проверено целей: {len(items)}. {classes}'
+
+
+def _neighbors(item: TargetReport) -> str:
+    if not item.neighbors_probed or item.neighbors_alive is None:
+        return '—'
+    return f'{item.neighbors_alive}/{item.neighbors_probed}'
+
+
+def _skipped(item: TargetReport) -> str:
+    text = 'Пропущено: ' + '; '.join(item.skipped_probes)
+    return text if len(text) <= 512 else text[:511] + '…'
+
+
+def _point(observation: str) -> str:
+    return f'Точка наблюдения: {observation or "не указана"}. Результат относится только к этой точке.'
+
+
+def compact_report(target, raw, observation, stamp):
+    from .card import card, card_parts
+
+    time = stamp.isoformat(timespec='seconds') if stamp else '—'
+    title, result, rows = card_parts(target, raw)
+    rich = InputRichMessage(blocks=[
+        InputRichBlockSectionHeading(text=title, size=2),
+        InputRichBlockParagraph(text=RichTextBold(text=result)),
+        _table([[_cell(name, header=True) for name, _ in rows],
+                [_cell(value) for _, value in rows]]),
+    ])
+    return rich, card(target, raw, observation, time)
+
+
 def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMessage:
     """Собирает InputRichMessage для sendRichMessage."""
     blocks: list[object] = [
@@ -115,8 +177,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
     blocks.append(
         InputRichBlockParagraph(
             text=[
-                RichTextBold(text="Точка наблюдения: "),
-                observation,
+                _point(observation),
                 f"  ·  {stamp.strftime('%d.%m.%Y %H:%M:%S')} UTC",
             ]
         )
@@ -139,12 +200,8 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
         )
         return InputRichMessage(blocks=blocks)  # type: ignore[arg-type]
 
-    dominant = dominant_class(report.reports)
-    blocks.append(
-        InputRichBlockParagraph(
-            text=[RichTextBold(text="Основной вывод: "), class_label(dominant)]
-        )
-    )
+    if len(report.reports) > 1:
+        blocks.append(InputRichBlockParagraph(text=_summary(report.reports)))
     blocks.append(InputRichBlockDivider())
 
     # --- таблица -------------------------------------------------------------
@@ -156,7 +213,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
             _cell(RichTextBold(text="RTT"), header=True),
             _cell(RichTextBold(text="Передача"), header=True),
             _cell(RichTextBold(text="Транспорт"), header=True),
-            _cell(RichTextBold(text="Соседи"), header=True),
+            _cell(RichTextBold(text="Соседи: ответили/проверено"), header=True),
         ]
     ]
     limit = _max_rows()
@@ -184,7 +241,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
             InputRichBlockParagraph(
                 text=[
                     RichTextBold(text=f"{item.target} — "),
-                    RichTextItalic(text=class_label(item.classification.klass)),
+                    RichTextItalic(text=_result(item)),
                 ]
             )
         )
@@ -214,11 +271,7 @@ def build_rich_message(report: CheckReport, *, observation: str) -> InputRichMes
                 "ICMP недоступен (нет raw-сокета), живость проверена через TCP — интерпретировать осторожно"
             )
         if item.skipped_probes:
-            notes.append(f"Пропущено: {'; '.join(item.skipped_probes)}")
-        if item.neighbors_probed:
-            notes.append(
-                f"Соседи {item.neighbors_alive}/{item.neighbors_dead} (проверено {item.neighbors_probed})"
-            )
+            notes.append(_skipped(item))
         if notes:
             blocks.append(
                 InputRichBlockParagraph(
@@ -242,17 +295,14 @@ def _max_rows() -> int:
 
 def _row_for(item: TargetReport) -> list[RichBlockTableCell]:
     klass = item.classification.klass
-    neighbors = "—"
-    if item.neighbors_probed:
-        neighbors = f"{item.neighbors_alive}/{item.neighbors_dead}"
     return [
         _cell(RichTextCode(text=item.target)),
-        _cell(f"{_CLASS_MARK.get(klass, '?')} {class_label(klass)}"),
-        _cell("—" if klass is VerdictClass.INSUFFICIENT_DATA else f"{item.classification.confidence:.0%}", align="center"),
+        _cell(f"{_CLASS_MARK.get(klass, '?')} {_result(item)}"),
+        _cell(_confidence(item), align="center"),
         _cell(_fmt_rtt(item.rtt_ms), align="right"),
         _cell(_fmt_throughput(item.throughput_bps), align="right"),
         _cell(_transport_note(item), align="center"),
-        _cell(neighbors, align="center"),
+        _cell(_neighbors(item), align="center"),
     ]
 
 
@@ -334,34 +384,31 @@ def _count(blocks: list[object]) -> int:
 
 def build_short_report(report: CheckReport, *, observation: str) -> str:
     """Короткая сводка для sendMessage: одна цель или краткий итог."""
-    if report.status.value != "done":
-        return f"Проверка не завершена: {report.error or 'причина не указана'}"
-
-    if not report.reports:
-        return "Агент вернул пустой результат."
-
-    if len(report.reports) == 1:
-        item = report.reports[0]
-        parts = [
-            f"{item.target} — {class_label(item.classification.klass)} "
-            f"(уверенность {item.classification.confidence:.0%})"
-        ]
-        if item.rtt_ms is not None:
-            parts.append(f"RTT {_fmt_rtt(item.rtt_ms)}")
-        if item.tls_reset_received:
-            parts.append("получен RST на TLS")
-        elif item.reset_received:
-            parts.append("получен RST")
-        elif item.tls_timeout_happened:
-            parts.append("TLS не отвечал до таймаута")
-        elif item.timeout_happened:
-            parts.append("ответа не было до таймаута")
-        return " | ".join(parts)
-
-    counts: dict[VerdictClass, int] = {}
-    for item in report.reports:
-        counts[item.classification.klass] = counts.get(item.classification.klass, 0) + 1
-    summary = "; ".join(
-        f"{class_label(k)}: {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1])
-    )
-    return f"Проверено целей: {len(report.reports)}. {summary}"
+    lines = [_point(observation)]
+    if report.status.value != 'done':
+        lines.append(f"Проверка не завершена: {report.error or 'причина не указана'}")
+    elif not report.reports:
+        lines.append('Агент вернул пустой результат.')
+    else:
+        if len(report.reports) > 1:
+            lines.append(_summary(report.reports))
+        for item in report.reports:
+            parts = [f'{item.target} — {_result(item)} (уверенность {_confidence(item)})']
+            if item.rtt_ms is not None:
+                parts.append(f'RTT {_fmt_rtt(item.rtt_ms)}')
+            transport = _transport_note(item)
+            if transport != '—':
+                parts.append(transport)
+            if item.classification.klass is VerdictClass.INSUFFICIENT_DATA:
+                parts.extend(s.description for s in item.classification.signals if s.code == 'no_data')
+            if _neighbors(item) != '—':
+                parts.append(f'Ответили соседи: {_neighbors(item)}')
+            if item.skipped_probes:
+                parts.append(_skipped(item))
+            if item.registry_note:
+                parts.append(item.registry_note)
+            lines.append(' | '.join(parts))
+            if sum(map(len, lines)) >= 4096:
+                break
+    text = '\n'.join(lines)
+    return text if len(text) <= 4096 else text[:4095] + '…'

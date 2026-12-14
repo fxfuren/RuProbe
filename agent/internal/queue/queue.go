@@ -7,6 +7,7 @@ package queue
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log"
 	"strings"
@@ -65,14 +66,14 @@ var ErrNotFound = errors.New("job not found")
 
 // Queue — пул воркеров с состоянием под RWMutex.
 type Queue struct {
-	mu     sync.RWMutex
-	jobs   map[string]*JobState
-	ch     chan *job
-	ttl    time.Duration
-	closed bool
+	runTarget func(context.Context, probe.Options) probe.Result
+	mu        sync.RWMutex
+	jobs      map[string]*JobState
+	ch        chan *job
+	ttl       time.Duration
+	closed    bool
 
 	workers int
-	counter uint64
 }
 
 type job struct {
@@ -82,6 +83,11 @@ type job struct {
 
 // New создаёт очередь с заданным числом воркеров и TTL завершённых заданий.
 func New(workers int, ttl time.Duration) *Queue {
+	return NewWithRunner(workers, ttl, probe.Run)
+}
+
+// NewWithRunner задаёт исполнитель одной цели для конкретной очереди.
+func NewWithRunner(workers int, ttl time.Duration, run func(context.Context, probe.Options) probe.Result) *Queue {
 	if workers < 1 {
 		workers = 4
 	}
@@ -89,16 +95,19 @@ func New(workers int, ttl time.Duration) *Queue {
 		ttl = 10 * time.Minute
 	}
 	q := &Queue{
-		jobs:    make(map[string]*JobState),
-		ch:      make(chan *job, 256),
-		ttl:     ttl,
-		workers: workers,
+		runTarget: run,
+		jobs:      make(map[string]*JobState),
+		ch:        make(chan *job, 256),
+		ttl:       ttl,
+		workers:   workers,
 	}
 	return q
 }
 
-// Run поднимает воркеров и TTL-сборщик. Возвращается, когда ctx отменён.
+// Run ждёт завершения воркеров. Close даёт доработать, отмена прерывает задания.
 func (q *Queue) Run(ctx context.Context) {
+	stop := context.AfterFunc(ctx, q.Close)
+	defer stop()
 	var wg sync.WaitGroup
 	for i := 0; i < q.workers; i++ {
 		wg.Add(1)
@@ -107,24 +116,31 @@ func (q *Queue) Run(ctx context.Context) {
 			q.worker(ctx)
 		}()
 	}
-	wg.Add(1)
+	sweepCtx, cancel := context.WithCancel(ctx)
+	swept := make(chan struct{})
 	go func() {
-		defer wg.Done()
-		q.sweeper(ctx)
+		defer close(swept)
+		q.sweeper(sweepCtx)
 	}()
-	<-ctx.Done()
 	wg.Wait()
+	cancel()
+	<-swept
 }
 
 // Submit ставит батч в очередь и возвращает идентификатор задания.
 func (q *Queue) Submit(volume Volume) (string, error) {
+	state, err := q.Accept(volume)
+	return state.JobID, err
+}
+
+// Accept возвращает снимок на момент приёма, независимо от скорости воркера и TTL.
+func (q *Queue) Accept(volume Volume) (JobState, error) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if q.closed {
-		q.mu.Unlock()
-		return "", errors.New("queue closed")
+		return JobState{}, errors.New("queue closed")
 	}
-	q.counter++
-	id := formatJobID(q.counter)
+	id := rand.Text()
 	total := len(expandTargets(volume))
 	state := &JobState{
 		JobID:     id,
@@ -134,19 +150,12 @@ func (q *Queue) Submit(volume Volume) (string, error) {
 		CreatedAt: time.Now().UTC(),
 		UpdatedAt: time.Now().UTC(),
 	}
-	q.jobs[id] = state
-	q.mu.Unlock()
-
 	select {
 	case q.ch <- &job{id: id, volume: volume}:
-		return id, nil
+		q.jobs[id] = state
+		return snapshot(state), nil
 	default:
-		q.mu.Lock()
-		state.Status = StatusFailed
-		state.Err = "queue full"
-		state.UpdatedAt = time.Now().UTC()
-		q.mu.Unlock()
-		return "", errors.New("queue full")
+		return JobState{}, errors.New("queue full")
 	}
 }
 
@@ -179,7 +188,8 @@ func (q *Queue) worker(ctx context.Context) {
 		results := q.execute(ctx, j.volume, j.id, func(done int) {
 			q.setProgress(j.id, done)
 		})
-		q.finish(j.id, results)
+		q.finish(j.id, results, ctx.Err())
+		log.Printf("job=%s published_at=%s results=%d", j.id, time.Now().UTC().Format(time.RFC3339Nano), len(results))
 	}
 }
 
@@ -226,7 +236,7 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 			continue
 		}
 		itemStart := time.Now()
-		result := probe.Run(ctx, probe.Options{
+		result := q.runTarget(ctx, probe.Options{
 			Target:          target,
 			Kinds:           kinds,
 			Port:            volume.Port,
@@ -238,7 +248,13 @@ func (q *Queue) execute(ctx context.Context, volume Volume, jobID string, onDone
 				log.Printf("job=%s item=%d start=%s elapsed=%s", jobID, i+1, name, time.Since(itemStart))
 				q.setCurrentProbe(jobID, name)
 			},
+			OnProbeDone: func(k probe.Kind, duration time.Duration, reason string) {
+				log.Printf("job=%s item=%d end=%s duration=%s reason=%q", jobID, i+1, k, duration, reason)
+			},
 		})
+		if ctx.Err() != nil {
+			return results
+		}
 		if tcp := result.Facts.TCP; tcp != nil {
 			log.Printf("job=%s item=%d tcp_connected=%t", jobID, i+1, tcp.Connected)
 		}
@@ -305,7 +321,7 @@ func (q *Queue) setCurrentProbe(id string, name string) {
 	}
 }
 
-func (q *Queue) finish(id string, results []probe.Result) {
+func (q *Queue) finish(id string, results []probe.Result, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	s, ok := q.jobs[id]
@@ -313,8 +329,16 @@ func (q *Queue) finish(id string, results []probe.Result) {
 		return
 	}
 	s.Status = StatusDone
+	if err != nil {
+		s.Status = StatusFailed
+		s.Err = err.Error()
+	} else if len(results) == 0 || len(results) != s.Progress.Total {
+		s.Status = StatusFailed
+		s.Err = "incomplete results"
+	}
+	s.CurrentProbe = ""
 	s.Results = results
-	s.Progress.Completed = s.Progress.Total
+	s.Progress.Completed = len(results)
 	s.UpdatedAt = time.Now().UTC()
 	s.tTL = s.UpdatedAt.Add(q.ttl)
 }
@@ -351,21 +375,6 @@ func snapshot(s *JobState) JobState {
 	out := *s
 	out.Results = append([]probe.Result{}, s.Results...)
 	return out
-}
-
-func formatJobID(n uint64) string {
-	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-	if n == 0 {
-		return "0"
-	}
-	var buf [16]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = digits[n%36]
-		n /= 36
-	}
-	return string(buf[i:])
 }
 
 func minDuration(a, b time.Duration) time.Duration {

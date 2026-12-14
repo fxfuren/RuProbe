@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from time import monotonic
+from weakref import WeakKeyDictionary
 
 from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
@@ -20,14 +22,16 @@ from aiogram.types import CallbackQuery, Message
 from .agent_client import AgentClient, JobSnapshot
 from .db import Database
 from .keyboards import MAIN_MENU, quick_targets
-from .models import TargetKind
-from .registry import BlockRegistry, registry_note_for
+from .archive import bound_check, details, history, keyboard, supplement
+from .models import Check, TargetKind
+from .registry import BlockRegistry
 from .rendering import (
     InputRichBlockParagraph,
     InputRichMessage,
     build_rich_message,
     build_short_report,
     enforce_limits,
+    compact_report,
 )
 from .service import CheckReport, create_check, fail_check, probes_for, run_check, target_kind_for
 from .settings import Settings
@@ -35,6 +39,7 @@ from .settings import Settings
 log = logging.getLogger(__name__)
 
 router = Router(name="ruprobe")
+_limits = WeakKeyDictionary()
 
 
 class ProbeFlow(StatesGroup):
@@ -100,6 +105,55 @@ def build_router(db: Database, settings: Settings, registry: BlockRegistry | Non
             await _start_probe(callback.message, target, db, settings, state, registry)
         await callback.answer()
 
+    @router.callback_query(F.data.startswith('report:'))
+    async def handle_report(callback: CallbackQuery, state: FSMContext) -> None:
+        message = callback.message
+        unavailable = 'Отчёт недоступен'
+        if not settings.new_card or not isinstance(message, Message):
+            await callback.answer(unavailable)
+            return
+        private = message.chat.type == 'private'
+        try:
+            _, action, key, page = callback.data.split(':')
+            key, page = int(key), int(page)
+        except ValueError:
+            await callback.answer(unavailable)
+            return
+        check = await bound_check(db, key, message.chat.id, message.message_id)
+        if not check or not check.results or page < 0 or (action == 'history' and not private):
+            await callback.answer(unavailable)
+            return
+        if action == 'repeat' and page == 0:
+            await callback.answer()
+            await _start_probe(message, check.target.value, db, settings, state, registry)
+            return
+        if action == 'home' and len(check.results) == 1:
+            row = check.results[0]
+            rich, text = compact_report(row.target_value, row.raw, check.observation_point.label(), row.created_at)
+            await callback.answer()
+            markup = keyboard(key, private)
+            try:
+                await message.edit_text(rich_message=rich, reply_markup=markup)
+            except Exception:
+                await message.edit_text(text, parse_mode=None, reply_markup=markup)
+            return
+        elif action == 'home':
+            text = f'Цель: {check.target.value}\nТочка: {check.observation_point.label()}\nРезультатов: {len(check.results)}'
+        elif action == 'history':
+            text = await history(db, check)
+        elif action in ('dns', 'details'):
+            text = details(check, dns=action == 'dns')
+        else:
+            await callback.answer(unavailable)
+            return
+        pages = max(1, (len(text) + 3599) // 3600)
+        if page >= pages:
+            await callback.answer(unavailable)
+            return
+        await callback.answer()
+        await message.edit_text(text[page*3600:(page+1)*3600], parse_mode=None,
+                                reply_markup=keyboard(key, private, action, page, pages))
+
     @router.message(ProbeFlow.waiting_target)
     async def handle_target(message: Message, state: FSMContext) -> None:
         target = (message.text or "").strip()
@@ -133,6 +187,34 @@ async def _start_probe(
     if bot is None or message.chat is None:
         return
 
+    limits = _limits.setdefault(db, {})
+    chat_id = message.chat.id
+    now = monotonic()
+    if limits.get(chat_id, 0) > now:
+        await message.answer('Проверка уже запущена или интервал ещё не истёк.')
+        return
+    limits[chat_id] = float('inf')
+    try:
+        task = await _schedule(message, target, db, settings, registry, bot)
+    except (Exception, asyncio.CancelledError):
+        limits.pop(chat_id, None)
+        raise
+
+    def release(done):
+        until = now + settings.check_interval_s
+        if done.cancelled() or done.exception() or not done.result() or until <= monotonic():
+            limits.pop(chat_id, None)
+        else:
+            limits[chat_id] = until
+            def expire():
+                if limits.get(chat_id) == until:
+                    limits.pop(chat_id)
+            done.get_loop().call_later(max(0, until - monotonic()), expire)
+
+    task.add_done_callback(release)
+
+
+async def _schedule(message, target, db, settings, registry, bot):
     point = await db.ensure_observation_point()
     kind = _target_kind(target)
     check_id = await create_check(
@@ -143,26 +225,7 @@ async def _start_probe(
         chat_id=message.chat.id,
     )
 
-    # Сначала база: адрес в реестре → с высокой вероятностью в бане.
-    # Проверка зондами идёт дальше в любом случае — реестр подтверждается фактом.
-    registry_hit = None
-    if registry is not None:
-        try:
-            registry_hit = registry.lookup(target)
-        except Exception:  # noqa: BLE001 — реестр не должен ронять прогон
-            log.exception("registry lookup failed")
-
-    registry_line = ""
-    if registry_hit is not None:
-        registry_line = registry_note_for(registry_hit)
-        if registry_hit.known:
-            registry_line = "в реестре: да" if registry_hit.listed else "в реестре: нет"
-        else:
-            registry_line = "в реестре: неизвестно"
-
     status_text = f"Проверяю {target}…"
-    if registry_line:
-        status_text = f"Проверяю {target} ({registry_line})…"
     try:
         status_message = await message.answer(status_text)
     except (Exception, asyncio.CancelledError):
@@ -183,12 +246,13 @@ async def _start_probe(
             observation=observation,
             chat_id=message.chat.id,
             status_message_id=status_message.message_id,
-            registry_hit=registry_hit,
+            registry=registry,
         )
     )
     # Без этого исключение фоновой задачи теряется в логе asyncio без контекста
     # проверки, и связать падение с конкретным check_id будет нечем.
     task.add_done_callback(_log_task_failure)
+    return task
 
 
 def _log_task_failure(task: asyncio.Task) -> None:
@@ -209,8 +273,8 @@ async def _run_and_report(
     observation: str,
     chat_id: int,
     status_message_id: int,
-    registry_hit=None,
-) -> None:
+    registry=None,
+) -> bool:
     """Прогоняет проверку, обновляя прогресс черновиком и завершая отчётом."""
     last_draft = 0.0
     loop = asyncio.get_running_loop()
@@ -245,7 +309,7 @@ async def _run_and_report(
                 observation_point_id=0,
                 check_id=check_id,
                 probes=_probes_for(target),
-                registry_hit=registry_hit,
+                registry=registry,
                 on_progress=on_progress,
             )
     except (Exception, asyncio.CancelledError) as exc:
@@ -256,13 +320,29 @@ async def _run_and_report(
             log.error('check_id=%s: не удалось записать FAILED', check_id)
         raise
 
-    await _deliver_report(
+    sent = await _deliver_report(
         bot=bot,
         report=report,
         observation=observation,
         chat_id=chat_id,
         status_message_id=status_message_id,
+        compact=settings.new_card and _target_kind(target) in (TargetKind.DOMAIN, TargetKind.NET),
+        markup=keyboard(check_id, chat_id > 0) if settings.new_card and report.reports else None,
     )
+    if sent and report.reports and (settings.new_card or settings.ru_file):
+        async with db.session() as session:
+            check = await session.get(Check, check_id)
+            if not check or check.chat_id != chat_id:
+                return False
+            check.message_id = sent.message_id
+            await session.commit()
+        if settings.ru_file:
+            try:
+                await supplement(bot, db, check_id, chat_id, sent.message_id, settings.ru_file,
+                                 reply_id=sent.message_id)
+            except Exception:
+                log.warning('check_id=%s: дополнение РФ недоступно', check_id, exc_info=True)
+    return report.status.value == 'done'
 
 
 async def _deliver_report(
@@ -272,27 +352,38 @@ async def _deliver_report(
     observation: str,
     chat_id: int,
     status_message_id: int,
-) -> None:
+    compact: bool = False,
+    markup=None,
+) -> Message | None:
     """Отправляет результат: короткий — обычным сообщением, подробный — rich."""
     try:
         await bot.delete_message(chat_id=chat_id, message_id=status_message_id)
     except Exception:  # noqa: BLE001
         log.debug("could not delete status message", exc_info=True)
 
+    short = None
     if report.status.value != "done" or len(report.reports) != 1:
-        await bot.send_message(chat_id=chat_id, text=build_short_report(report, observation=observation))
+        short = await bot.send_message(chat_id=chat_id, text=build_short_report(report, observation=observation))
 
     if report.status.value != "done":
         return
 
-    message = enforce_limits(build_rich_message(report, observation=observation))
+    text = None
+    if compact and len(report.reports) == 1:
+        item = report.reports[0]
+        message, text = compact_report(item.target, item.raw, observation, item.observed_at or report.finished_at)
+    else:
+        message = build_rich_message(report, observation=observation)
+    message = enforce_limits(message)
     try:
-        await bot.send_rich_message(chat_id=chat_id, rich_message=message)
+        return await bot.send_rich_message(chat_id=chat_id, rich_message=message, reply_markup=markup)
     except Exception:  # noqa: BLE001
         # Rich-сообщение может быть недоступно конкретному клиенту API или
         # отклонено по лимитам — тогда отдаём текстовую сводку.
         log.warning("rich message failed, falling back to text", exc_info=True)
-        await bot.send_message(chat_id=chat_id, text=build_short_report(report, observation=observation))
+        if len(report.reports) == 1:
+            return await bot.send_message(chat_id=chat_id, text=text or build_short_report(report, observation=observation), reply_markup=markup)
+        return short
 
 
 def _draft_message(text: str):

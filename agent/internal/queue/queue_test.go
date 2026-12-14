@@ -18,7 +18,7 @@ func TestSweepRemovesFinishedJobs(t *testing.T) {
 	}
 
 	// Завершаем задание вручную: сеть в тесте не нужна.
-	q.finish(id, []probe.Result{{Target: "192.0.2.1"}})
+	q.finish(id, []probe.Result{{Target: "192.0.2.1"}}, nil)
 
 	state, err := q.Get(id)
 	if err != nil {
@@ -55,8 +55,39 @@ func TestSweepKeepsUnfinishedJobs(t *testing.T) {
 	}
 }
 
+func fakeRun(_ context.Context, o probe.Options) probe.Result {
+	return probe.Result{Target: o.Target.Raw}
+}
+
+func TestFullQueueDoesNotStoreRejected(t *testing.T) {
+	q := NewWithRunner(1, time.Minute, fakeRun)
+	v := Volume{Targets: []string{"a.example"}}
+	for i := 0; i < cap(q.ch); i++ {
+		if _, err := q.Submit(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if id, err := q.Submit(v); err == nil || id != "" || len(q.jobs) != cap(q.ch) {
+		t.Fatalf("rejected id=%q err=%v stored=%d", id, err, len(q.jobs))
+	}
+}
+
+func TestCancelStopsWorkers(t *testing.T) {
+	q := NewWithRunner(2, time.Minute, fakeRun)
+	defer q.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { q.Run(ctx); close(done) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("workers stuck")
+	}
+}
+
 func TestQueueRunsJobAndReportsDone(t *testing.T) {
-	q := New(2, time.Minute)
+	q := NewWithRunner(2, time.Minute, fakeRun)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go q.Run(ctx)
@@ -107,7 +138,7 @@ func TestGetUnknownJob(t *testing.T) {
 
 // TestConcurrentAccess — состояние читается под блокировкой, гонок быть не должно.
 func TestConcurrentAccessNoRace(t *testing.T) {
-	q := New(4, time.Minute)
+	q := NewWithRunner(4, time.Minute, fakeRun)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go q.Run(ctx)

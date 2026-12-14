@@ -13,6 +13,19 @@ from ruprobe_bot.classifier import classify
 from ruprobe_bot.models import VerdictClass
 
 
+@pytest.mark.parametrize('status', [None, 200, 302, 403, 503])
+def test_connected_domain_with_silent_neighbors(status):
+    raw = {'tcp': {'connected': True, 'rtt_ms': 167.521},
+           'neighbors': {'alive': 0, 'dead': 16, 'probed': 16}}
+    expected = VerdictClass.INSUFFICIENT_DATA
+    if status:
+        raw['tls_full'] = {'tls_handshake': True, 'http_status': status}
+        expected = VerdictClass.AVAILABLE if status < 400 else VerdictClass.HTTP_ERROR
+    result = classify(raw)
+    assert result.klass is expected
+    assert 'TCP не установился' not in str(result)
+
+
 def test_dns_interference_from_substitution():
     raw = {
         "dns": {

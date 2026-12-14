@@ -107,7 +107,8 @@ async def test_failure_report_matches_storage(case, mode):
         assert row.status == report.status == CheckStatus.FAILED
         assert row.error == report.error and row.error and row.finished_at
         assert not report.reports
-        assert not await session.scalar(text('SELECT count(*) FROM probe_results'))
+        assert await session.scalar(text('SELECT count(*) FROM probe_results')) == int(mode == 'failed')
+        assert not await session.scalar(text('SELECT count(*) FROM verdicts'))
 
 
 async def test_initial_delivery_failure(case):

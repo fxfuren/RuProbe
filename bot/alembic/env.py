@@ -35,6 +35,7 @@ target_metadata = Base.metadata
 def _database_url() -> str:
     url = os.getenv("ALEMBIC_DATABASE_URL")
     if url:
+        print('ALEMBIC_DATABASE_URL overrides application DB_PATH', file=sys.stderr)
         return url
     settings = get_settings()
     if not context.is_offline_mode():
